@@ -1,0 +1,8 @@
+.git
+bin
+report.json
+report.sarif
+*.test
+README.md
+Makefile
+Dockerfile

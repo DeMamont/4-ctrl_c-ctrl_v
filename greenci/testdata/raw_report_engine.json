@@ -1,0 +1,63 @@
+{
+  "target": "testdata/patch_b",
+  "risk_score": 49,
+  "risk_level": "MEDIUM",
+  "passed_gate": true,
+  "summary": "Maintainability risk: MEDIUM (49/100). Findings: 1, duplicate clusters: 1.",
+  "metrics": {
+    "duplication_count": 1,
+    "max_nesting_depth": 1,
+    "magic_numbers": 0,
+    "diff_bloat_ratio": 0.0,
+    "empty_test_asserts": 0
+  },
+  "findings": [
+    {
+      "rule_id": "DUPLICATE_BUSINESS_RULE",
+      "rule_hash": "9ebed29e074609a4",
+      "severity": "HIGH",
+      "weight": 49,
+      "rule_definitions": 3,
+      "entry_points": [
+        "batch",
+        "submitApi",
+        "submitPortal"
+      ],
+      "business_rule": "(LOGIC_OP:&& (MEMBER VAR:$VAR_0 PROP:ready) (LOGIC_OP:! (MEMBER VAR:$VAR_0 PROP:hold)))",
+      "impact": "Identical rule logic is independently defined in 3 places (batch, submitApi, submitPortal). Future rule changes risk partial updates.",
+      "message": "Duplicated business rule (3 definitions)",
+      "location": {
+        "file": "src/api.ts",
+        "start_line": 4,
+        "end_line": 4,
+        "snippet": "if (o.ready && !o.hold) {",
+        "symbol_name": "submitApi"
+      },
+      "related_locations": [
+        {
+          "file": "src/batch.ts",
+          "start_line": 2,
+          "end_line": 2,
+          "snippet": "return items.filter(x => x.ready && !x.hold);",
+          "symbol_name": "batch"
+        },
+        {
+          "file": "src/portal.ts",
+          "start_line": 2,
+          "end_line": 2,
+          "snippet": "if (order.ready && !order.hold) {",
+          "symbol_name": "submitPortal"
+        }
+      ]
+    }
+  ],
+  "metadata": {
+    "tool_version": "0.1.0",
+    "rules_version": "1.0.0",
+    "rules_hash": "dab990149f3862fd",
+    "analyzed_files_count": 3,
+    "languages_detected": [
+      "typescript"
+    ]
+  }
+}
