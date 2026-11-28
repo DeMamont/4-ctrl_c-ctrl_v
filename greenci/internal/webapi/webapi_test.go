@@ -565,6 +565,41 @@ func TestTargetsListsFixtures(t *testing.T) {
 	}
 }
 
+func TestTargetsListsBenchmarkPatches(t *testing.T) {
+	server := testServer(t)
+	for _, dir := range []string{
+		"benchmarks/01-order-dispatch/patch_a",
+		"benchmarks/01-order-dispatch/patch_b",
+		"benchmarks/01-order-dispatch/tests",
+		"benchmarks/flat",
+		"benchmarks/node_modules/pkg",
+	} {
+		if err := os.MkdirAll(filepath.Join(server.workspace, filepath.FromSlash(dir)), 0o755); err != nil {
+			t.Fatalf("creating %s: %v", dir, err)
+		}
+	}
+
+	got := server.benchmarkDirs()
+	want := []string{
+		"benchmarks/01-order-dispatch/patch_a",
+		"benchmarks/01-order-dispatch/patch_b",
+		"benchmarks/flat",
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("benchmarkDirs = %v, want %v", got, want)
+	}
+
+	for _, target := range server.Targets() {
+		if target.Path == "benchmarks/01-order-dispatch/patch_b" {
+			if target.Label != "benchmark / 01-order-dispatch/patch_b" {
+				t.Errorf("label = %q, want the case name in it", target.Label)
+			}
+			return
+		}
+	}
+	t.Error("Targets() does not offer benchmarks/01-order-dispatch/patch_b")
+}
+
 func TestRulesEndpointReportsAbsence(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "testdata", "patch_b"), 0o755); err != nil {

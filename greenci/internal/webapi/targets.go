@@ -52,7 +52,7 @@ func (s *Server) Targets() []Target {
 	}
 
 	for _, dir := range s.benchmarkDirs() {
-		add(dir, "benchmark / "+filepath.Base(dir), "benchmark")
+		add(dir, "benchmark / "+strings.TrimPrefix(dir, "benchmarks/"), "benchmark")
 	}
 	for _, fixture := range s.demoTargets() {
 		if s.isDir(fixture.Path) {
@@ -62,22 +62,49 @@ func (s *Server) Targets() []Target {
 	return out
 }
 
-// benchmarkDirs finds benchmarks/* directories, which is where the analyzer
-// team keeps its own fixtures.
+// benchmarkDirs finds the benchmark patches. A benchmark case is a directory
+// holding patch_* variants next to its tests (benchmarks/01-order-dispatch/
+// patch_a); each variant is offered on its own, so the analyzer never scans a
+// case's tests or both variants at once. A benchmarks/<dir> without patch_*
+// children is offered as-is, which keeps a flat benchmarks/patch_a working.
 func (s *Server) benchmarkDirs() []string {
-	entries, err := os.ReadDir(filepath.Join(s.workspace, "benchmarks"))
+	root := filepath.Join(s.workspace, "benchmarks")
+	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil
 	}
 	var dirs []string
 	for _, entry := range entries {
-		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+		name := entry.Name()
+		if !entry.IsDir() || strings.HasPrefix(name, ".") || name == "node_modules" {
 			continue
 		}
-		dirs = append(dirs, "benchmarks/"+entry.Name())
+		patches := patchDirs(filepath.Join(root, name))
+		if len(patches) == 0 {
+			dirs = append(dirs, "benchmarks/"+name)
+			continue
+		}
+		for _, patch := range patches {
+			dirs = append(dirs, "benchmarks/"+name+"/"+patch)
+		}
 	}
 	sort.Strings(dirs)
 	return dirs
+}
+
+// patchDirs lists the patch_* subdirectories of one benchmark case.
+func patchDirs(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, entry := range entries {
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), "patch_") {
+			out = append(out, entry.Name())
+		}
+	}
+	return out
 }
 
 func (s *Server) isDir(rel string) bool {

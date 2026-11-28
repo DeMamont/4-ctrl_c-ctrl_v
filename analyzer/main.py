@@ -38,6 +38,10 @@ def load_rules_config(rules_path: str | None) -> Dict[str, Any]:
             for key in ("version", "min_tokens_for_duplicate", "max_allowed_branches", "max_allowed_depth"):
                 if key in user_cfg:
                     config[key] = user_cfg[key]
+            # A set, like the default: the engine only tests membership, and
+            # _compute_rules_hash sorts sets, so rules_hash stays identical.
+            if isinstance(user_cfg.get("safe_literals"), list):
+                config["safe_literals"] = {str(v).lower() for v in user_cfg["safe_literals"]}
             if isinstance(user_cfg.get("weights"), dict):
                 config["weights"].update(user_cfg["weights"])
             if isinstance(user_cfg.get("thresholds"), dict):

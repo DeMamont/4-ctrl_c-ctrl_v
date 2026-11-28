@@ -1,0 +1,72 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: greenci (Go)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: greenci/go.sum
+      - run: make test
+
+  benchmarks-green:
+    name: benchmarks are green (patch A and B pass the same tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: make bench-test
+
+  analyzer:
+    name: analyzer tests + benchmark gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: analyzer unit tests
+        run: PYTHONPATH=. python -m unittest discover -s TestBenches -v
+      - name: good/bad examples
+        run: python examples/check_examples.py -v
+      - name: benchmark gate (expected levels + 5x SHA-256)
+        run: python benchmarks/run_benchmarks.py --json bench.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-results
+          path: bench.json
+          if-no-files-found: ignore
+
+  docker:
+    name: image runs air-gapped
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t greenci .
+      - name: default demo
+        run: docker run --rm --network none greenci
+      - name: good/bad examples inside the image
+        run: docker run --rm --network none greenci examples
+      - name: benchmark gate inside the image
+        run: docker run --rm --network none greenci bench --runs 3
+      - name: real engine, no mount, A vs B
+        run: >
+          docker run --rm --network none greenci
+          --target benchmarks/01-order-dispatch/patch_a
+          --compare benchmarks/01-order-dispatch/patch_b

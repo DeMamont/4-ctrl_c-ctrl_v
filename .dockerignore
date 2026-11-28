@@ -6,3 +6,5 @@ report.sarif
 README.md
 Makefile
 Dockerfile
+**/__pycache__
+**/node_modules

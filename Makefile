@@ -10,6 +10,10 @@
 #   make docker-demo - run the same demo inside the container
 #   make web       - serve the local dashboard on http://localhost:8080
 #   make docker-web - the same dashboard from the image, port 8080
+#   make bench-test - green CI: benchmark unit tests pass for patch A and B
+#   make bench     - benchmark gate: expected risk levels + 5x SHA-256 per patch
+#   make bench-compare - greenci --compare on every benchmark pair
+#   make docker-bench - the benchmark gate inside the image, air-gapped
 #
 # Targets that need the analyzer engine are guarded: they print a hint instead
 # of failing when analyzer/main.py is not present in this checkout.
@@ -39,7 +43,7 @@ ENGINE_DEPS := $(firstword $(wildcard requirements.txt requirments.txt analyzer/
 
 .DEFAULT_GOAL := build
 
-.PHONY: all build test vet fmt verify demo demo-json sarif demo-a demo-b compare markdown engine-check web web-build docker-build docker-demo docker-verify docker-engine docker-compare docker-markdown docker-web docker-info docker-offline docker-offline-verify clean
+.PHONY: bench-test bench bench-compare docker-bench docker-freeze all build test vet fmt verify demo demo-json sarif demo-a demo-b compare markdown engine-check web web-build docker-build docker-demo docker-verify docker-engine docker-compare docker-markdown docker-web docker-info docker-offline docker-offline-verify clean
 
 all: build test
 
@@ -173,6 +177,36 @@ docker-offline:
 docker-offline-verify:
 	docker run --rm --network none $(IMAGE) --from-raw /app/testdata/raw_report_b.json \
 		--target /app/testdata/patch_b --format json --verify-runs 5
+
+# ---- benchmarks (benchmarks/<case>/patch_a vs patch_b) ----------------------
+BENCH_CASES := $(sort $(patsubst %/patch_a/,%,$(wildcard benchmarks/*/patch_a/)))
+
+# Green CI: one node:test suite per case, run against both variants. Needs only
+# Node >= 20, no npm install.
+bench-test:
+	cd benchmarks && node --test
+
+# The benchmark gate: every patch is scanned 5x by the real analyzer; fails on
+# hash drift, on an unexpected risk level, or when B does not score above A.
+bench: engine-check
+	python3 benchmarks/run_benchmarks.py --rules $(RULES)
+
+# The headline table for every pair, through the Go CLI.
+bench-compare: build engine-check
+	@for case in $(BENCH_CASES); do \
+		$(BIN) --engine "$(ENGINE)" --rules $(RULES) \
+			--target $$case/patch_a --compare $$case/patch_b || exit $$?; \
+	done
+
+# The same gate inside the image: analyzer, grammars and benchmarks are baked
+# in, so this needs neither a mount nor the network.
+docker-bench: docker-build
+	docker run --rm --network none $(IMAGE) bench
+
+# Prints the exact analyzer dependency versions resolved in the image; paste
+# them into requirements.txt to pin the transitive ones too.
+docker-freeze: docker-build
+	docker run --rm --entrypoint pip $(IMAGE) freeze --path /opt/engine/lib/python3.12/site-packages
 
 clean:
 	rm -rf bin $(OUT_JSON) $(OUT_SARIF) $(OUT_MD)

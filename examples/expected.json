@@ -1,0 +1,15 @@
+{
+  "description": "Smoke tests for the analyzer: each directory is one --target. Expected risk_level with the repository rules.json.",
+  "examples": {
+    "bad/01-dispatch-copied-ts": { "level": "HIGH", "why": "slide Patch B: ready && !hold copied 3x (portal, api, batch)" },
+    "bad/02-discount-copied-py": { "level": "HIGH", "why": "Python: discount rule copied 3x + magic 100 and 0.9" },
+    "bad/03-nested-pyramid-js": { "level": "HIGH", "why": "9 decision points, nesting depth 7 in one function" },
+    "bad/04-magic-numbers-js": { "level": "MEDIUM", "why": "4 hardcoded numbers in branches, no duplication" },
+    "bad/05-label-added-in-one-place-js": { "level": "MEDIUM", "why": "label check added to portal only; api and batch still share the old copy" },
+    "good/01-dispatch-single-rule-ts": { "level": "LOW", "why": "slide Patch A: one canDispatch, referenced 3x" },
+    "good/02-discount-one-module-py": { "level": "LOW", "why": "Python: named constants, one discount function" },
+    "good/03-guard-clauses-js": { "level": "LOW", "why": "same job as bad/03 with small functions" },
+    "good/04-rate-table-js": { "level": "LOW", "why": "same prices as bad/04, kept in one table" },
+    "good/05-label-added-once-js": { "level": "LOW", "why": "label check added in one place, all entry points use it" }
+  }
+}

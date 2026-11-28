@@ -1,0 +1,6 @@
+# Analyzer runtime (Python 3.12). Pinned so every judge, CI run and Docker
+# build resolves the same parser: a different grammar version can change the
+# AST and therefore the report hash.
+tree-sitter-language-pack==1.28.0
+# TODO: replace with the exact version `make docker-freeze` prints.
+tree-sitter>=0.27.0

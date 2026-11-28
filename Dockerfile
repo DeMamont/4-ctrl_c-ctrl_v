@@ -62,7 +62,7 @@ try:
 except ImportError:
     print("tree-sitter-language-pack not installed - nothing to prefetch")
 else:
-    prefetch(["typescript", "tsx", "javascript"])
+    prefetch(["typescript", "tsx", "javascript", "python"])
     print("grammars prefetched into the image")
 PY
 
@@ -119,6 +119,17 @@ if [ -d "${GREENCI_BAKED_CACHE:-/nonexistent}" ]; then
     fi
     export XDG_CACHE_HOME="$run_cache"
 fi
+# `docker run greenci bench [--runs N]` runs the benchmark gate (expected risk
+# levels + SHA-256 determinism) through the same cache setup as the CLI.
+if [ "${1:-}" = "bench" ]; then
+    shift
+    exec python3 benchmarks/run_benchmarks.py "$@"
+fi
+# `docker run greenci examples [-v]`: good/bad smoke samples vs expected levels.
+if [ "${1:-}" = "examples" ]; then
+    shift
+    exec python3 examples/check_examples.py "$@"
+fi
 exec greenci "$@"
 SH
 
@@ -129,6 +140,17 @@ COPY --chown=greenci:greenci greenci/testdata/ /app/testdata/
 # image - or bind-mounting a checkout over /workspace - needs no rebuild.
 COPY --chown=greenci:greenci web/ /app/web/
 COPY --chown=greenci:greenci rules.json /app/rules.json
+
+# The analyzer, its rules and the benchmark pairs are baked into /workspace, so
+# the real engine runs with no bind mount:
+#   docker run --rm --network none greenci --target benchmarks/02-shipping-label/patch_b
+#   docker run --rm --network none greenci bench
+# Mounting a checkout over /workspace replaces all of this with the local copy.
+COPY --chown=greenci:greenci analyzer/ /workspace/analyzer/
+COPY --chown=greenci:greenci src/ /workspace/src/
+COPY --chown=greenci:greenci benchmarks/ /workspace/benchmarks/
+COPY --chown=greenci:greenci examples/ /workspace/examples/
+COPY --chown=greenci:greenci rules.json /workspace/rules.json
 
 # /workspace is the mount point for the analyzed repository, so the defaults
 # --engine "python3 analyzer/main.py" and --rules rules.json resolve against the
