@@ -3,6 +3,12 @@
 /report.json
 /report.sarif
 
+# Web dashboard: there is no build step, so nothing but the binaries and the
+# editor droppings of a future toolchain belong here.
+/bin/greenci-web
+web/dist/
+web/node_modules/
+
 # Go workspace leftovers
 greenci/greenci
 *.test
