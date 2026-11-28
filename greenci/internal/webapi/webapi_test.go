@@ -497,7 +497,10 @@ func TestSARIFExportIsValidSARIF(t *testing.T) {
 
 // TestCustomRulesDoNotTouchRepository proves the sandbox is really a sandbox.
 func TestCustomRulesDoNotTouchRepository(t *testing.T) {
-	server := testServer(t)
+	// A captured report was built with the repository rules and is refused under
+	// sandbox rules (TestSandboxRulesRefusedOnCapturedReports), so the sandbox
+	// itself can only be observed through a live analyzer.
+	server := engineServer(t)
 	handler := server.Handler()
 
 	before, err := os.ReadFile(filepath.Join(server.workspace, "rules.json"))
@@ -516,7 +519,13 @@ func TestCustomRulesDoNotTouchRepository(t *testing.T) {
 	}
 	body := decode[struct {
 		Reproduce string `json:"reproduce_command"`
+		Source    string `json:"source"`
 	}](t, rec)
+	// A fixture-backed answer would mean the sandbox rules never reached an
+	// analyzer, which is exactly what this test must not accept.
+	if body.Source != SourceEngine {
+		t.Errorf("source = %q, want %q: sandbox rules need a live analyzer run", body.Source, SourceEngine)
+	}
 	if !strings.Contains(body.Reproduce, "--rules 'custom-rules.json'") {
 		t.Errorf("reproduce_command = %q, want it to name the sandbox rules file", body.Reproduce)
 	}
@@ -1005,21 +1014,87 @@ func TestSimulateUsesSandboxRules(t *testing.T) {
 // TestSandboxRulesRefusedOnCapturedReports pins the honesty rule for fixture
 // mode: a captured report was produced with the repository rules, so reusing it
 // under different rules would display a score those rules never produced.
+// Every endpoint that accepts custom_rules must enforce it, otherwise a route
+// could quietly replay repository-rule bytes under a sandbox label.
 func TestSandboxRulesRefusedOnCapturedReports(t *testing.T) {
 	handler := testServer(t).Handler()
+
+	cases := []struct {
+		name string
+		path string
+		body map[string]any
+	}{
+		{"analyze", "/api/analyze", map[string]any{}},
+		{"compare", "/api/compare", map[string]any{"target_b": "greenci/testdata/patch_a"}},
+		{"verify", "/api/verify", map[string]any{"runs": 2}},
+		{"simulate", "/api/simulate", map[string]any{}},
+		{"export-markdown", "/api/export/markdown?preview=1", map[string]any{}},
+		{"export-sarif", "/api/export/sarif", map[string]any{}},
+		{"export-json", "/api/export/json", map[string]any{}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Only patch_b has a captured report, so compare puts it on the
+			// left: the guard must trip on the first analysis, not halfway.
+			rec := post(t, handler, tc.path, mergeBody(tc.body, map[string]any{
+				"target":       "greenci/testdata/patch_b",
+				"target_a":     "greenci/testdata/patch_b",
+				"custom_rules": customRules(),
+			}))
+			if rec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("status = %d, want 422: %s", rec.Code, rec.Body.String())
+			}
+			body := decode[struct {
+				Error  string `json:"error"`
+				Detail string `json:"detail"`
+			}](t, rec)
+			if !strings.Contains(body.Detail, "captured report") {
+				t.Errorf("detail = %q, want it to name the captured report", body.Detail)
+			}
+			if !strings.Contains(body.Detail, "live analyzer") {
+				t.Errorf("detail = %q, want it to say a live analyzer is required", body.Detail)
+			}
+		})
+	}
+}
+
+// TestSandboxRulesAllowedOnLiveAnalyzer is the other half of the guard: the
+// same request must succeed when the analyzer is live, so the 422 can never be
+// satisfied by refusing sandbox rules outright.
+func TestSandboxRulesAllowedOnLiveAnalyzer(t *testing.T) {
+	handler := engineServer(t).Handler()
 
 	rec := post(t, handler, "/api/analyze", map[string]any{
 		"target":       "greenci/testdata/patch_b",
 		"custom_rules": customRules(),
 	})
-	if rec.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("status = %d, want 422: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
 	}
 	body := decode[struct {
-		Error  string `json:"error"`
-		Detail string `json:"detail"`
+		Source   string   `json:"source"`
+		Warnings []string `json:"warnings"`
 	}](t, rec)
-	if !strings.Contains(body.Detail, "captured report") {
-		t.Errorf("detail = %q, want it to name the captured report", body.Detail)
+	if body.Source != SourceEngine {
+		t.Errorf("source = %q, want %q", body.Source, SourceEngine)
 	}
+	for _, warning := range body.Warnings {
+		if strings.Contains(warning, "captured report") {
+			t.Errorf("warning = %q, want no fixture fallback under a live analyzer", warning)
+		}
+	}
+}
+
+// mergeBody returns base with overlay applied, without mutating the table entry
+// (subtests run sequentially but a shared map would leak between them).
+func mergeBody(base, overlay map[string]any) map[string]any {
+	merged := make(map[string]any, len(base)+len(overlay))
+	for key, value := range base {
+		merged[key] = value
+	}
+	for key, value := range overlay {
+		merged[key] = value
+	}
+	return merged
 }
