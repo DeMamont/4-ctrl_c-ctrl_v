@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -129,7 +130,9 @@ func TestDemoFixtureSARIFLoads(t *testing.T) {
 		if loc.Region.StartLine < 1 {
 			t.Errorf("SARIF startLine must be >= 1: %d", loc.Region.StartLine)
 		}
-		if _, err := os.Stat(filepath.Join("testdata", "patch_b", loc.ArtifactLocation.URI)); err != nil {
+		// URIs are relative to the working directory (the module dir here), so
+		// clicking one in VS Code resolves from the repository root.
+		if _, err := os.Stat(loc.ArtifactLocation.URI); err != nil {
 			t.Errorf("SARIF points at a file that does not exist: %v", err)
 		}
 	}
@@ -322,5 +325,57 @@ func TestFailOnNamesEscalatingFinding(t *testing.T) {
 	}
 	if got := exitCode(err); got != exitRiskThreshold {
 		t.Errorf("exit code = %d, want %d", got, exitRiskThreshold)
+	}
+}
+
+// TestCompareRejectsContradictoryFlags keeps `--compare` honest: a single
+// captured report cannot describe both sides, and a comparison is a review
+// artefact rather than a JSON document.
+func TestCompareRejectsContradictoryFlags(t *testing.T) {
+	base := []string{
+		"--target", filepath.Join("testdata", "patch_a"),
+		"--compare", filepath.Join("testdata", "patch_b"),
+	}
+
+	cases := map[string][]string{
+		"--from-raw": {"--from-raw", filepath.Join("testdata", "raw_report_b.json")},
+		"--format":   {"--format", "json"},
+	}
+	for name, extra := range cases {
+		err := run(append(append([]string{}, base...), extra...))
+		if err == nil {
+			t.Errorf("%s combined with --compare must be rejected", name)
+			continue
+		}
+		if got := exitCode(err); got != exitFailure {
+			t.Errorf("%s: exit code = %d, want %d", name, got, exitFailure)
+		}
+	}
+}
+
+// TestCompareBuildsBothTargets proves --compare runs the builder once per side
+// instead of reusing one report for both columns.
+func TestCompareBuildsBothTargets(t *testing.T) {
+	// runCompare validates that both targets exist, so use real directories.
+	left := filepath.Join("testdata", "patch_a")
+	right := filepath.Join("testdata", "patch_b")
+
+	var seen []string
+	buildOne := func(target, _ string) (greenci.FinalReport, []byte, []string, error) {
+		seen = append(seen, target)
+		if target == left {
+			return greenci.FinalReport{TargetPath: left, RiskLevel: "LOW"}, []byte("{}"), nil, nil
+		}
+		return greenci.FinalReport{
+			TargetPath: right, RiskLevel: "HIGH", RiskScore: 74,
+			Findings: []greenci.FinalFinding{{RuleID: "DUPLICATE_BUSINESS_RULE", RuleDefinitions: 3}},
+		}, []byte("{}"), nil, nil
+	}
+
+	if err := runCompare(context.Background(), buildOne, left, right, "none", "", "", true); err != nil {
+		t.Fatalf("runCompare: %v", err)
+	}
+	if len(seen) != 2 || seen[0] != left || seen[1] != right {
+		t.Errorf("builder called with %v, want [%s %s]", seen, left, right)
 	}
 }

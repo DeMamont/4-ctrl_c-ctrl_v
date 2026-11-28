@@ -551,3 +551,121 @@ func TestEscalatingSeverity(t *testing.T) {
 		t.Errorf("EscalatingSeverity = %q, want empty when the report itself is HIGH", got)
 	}
 }
+
+// TestChangeAmplificationNamesStaleSites pins the wording: if exactly one site is
+// updated the other N-1 keep the old behaviour, so the sentence must not claim
+// every entry point goes stale.
+func TestChangeAmplificationNamesStaleSites(t *testing.T) {
+	got := changeAmplification(FinalFinding{
+		RuleDefinitions: 3,
+		EntryPoints:     []string{"batch", "submitApi", "submitPortal"},
+	})
+	want := "If a new requirement lands and only batch is updated, the other 2 entry points (submitApi, submitPortal) silently keep the old behaviour."
+	if !strings.Contains(got, want) {
+		t.Errorf("change amplification wording is wrong:\n got: %s\nwant: %s", got, want)
+	}
+	if strings.Contains(got, "silently keep the old behaviour") && strings.Contains(got, "batch, submitApi, submitPortal silently") {
+		t.Error("every entry point is described as stale, but one was just updated")
+	}
+
+	single := changeAmplification(FinalFinding{
+		RuleDefinitions: 2,
+		EntryPoints:     []string{"api", "portal"},
+	})
+	if !strings.Contains(single, "only api is updated, portal silently keeps") {
+		t.Errorf("singular wording is wrong: %s", single)
+	}
+}
+
+// TestSARIFURIsResolveFromWorkingDirectory guards the VS Code trap: a bare
+// src/api.ts resolves against the repository root, which now really contains an
+// unrelated src/ directory. The URI must carry the target prefix.
+func TestSARIFURIsResolveFromWorkingDirectory(t *testing.T) {
+	raw, err := LoadRawFile("../../testdata/raw_report_engine.json")
+	if err != nil {
+		t.Fatalf("LoadRawFile: %v", err)
+	}
+	reader, err := NewSnippetReader("../../testdata/patch_b")
+	if err != nil {
+		t.Fatalf("NewSnippetReader: %v", err)
+	}
+	// Exactly how the CLI builds it: --target greenci/testdata/patch_b
+	report, _ := Build(reader, raw, BuildOptions{
+		DisplayTarget: "greenci/testdata/patch_b",
+		ContextLines:  1,
+	})
+
+	data, err := ToSARIF(report)
+	if err != nil {
+		t.Fatalf("ToSARIF: %v", err)
+	}
+
+	var log struct {
+		Runs []struct {
+			Results []struct {
+				Locations []struct {
+					PhysicalLocation struct {
+						ArtifactLocation struct {
+							URI string `json:"uri"`
+						} `json:"artifactLocation"`
+					} `json:"physicalLocation"`
+				} `json:"locations"`
+				RelatedLocations []struct {
+					PhysicalLocation struct {
+						ArtifactLocation struct {
+							URI string `json:"uri"`
+						} `json:"artifactLocation"`
+					} `json:"physicalLocation"`
+				} `json:"relatedLocations"`
+			} `json:"results"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(data, &log); err != nil {
+		t.Fatalf("SARIF is invalid JSON: %v", err)
+	}
+
+	var uris []string
+	for _, result := range log.Runs[0].Results {
+		for _, loc := range result.Locations {
+			uris = append(uris, loc.PhysicalLocation.ArtifactLocation.URI)
+		}
+		for _, loc := range result.RelatedLocations {
+			uris = append(uris, loc.PhysicalLocation.ArtifactLocation.URI)
+		}
+	}
+	if len(uris) == 0 {
+		t.Fatal("no SARIF locations produced")
+	}
+
+	for _, uri := range uris {
+		if filepath.IsAbs(uri) || strings.HasPrefix(uri, "/") {
+			t.Errorf("URI must stay relative to the working directory: %q", uri)
+		}
+		if !strings.HasPrefix(uri, "greenci/testdata/patch_b/") {
+			t.Errorf("URI lost the target prefix and would resolve against the repo root: %q", uri)
+		}
+		// go test runs in greenci/internal/greenci, so the repo root is three up.
+		if _, err := os.Stat(filepath.Join("..", "..", "..", uri)); err != nil {
+			t.Errorf("SARIF URI does not resolve to a real file: %q (%v)", uri, err)
+		}
+	}
+}
+
+// TestSARIFBaseDirRejectsUnsafePrefixes keeps machine-specific or escaping
+// targets from turning into absolute or parent-traversing URIs.
+func TestSARIFBaseDirRejectsUnsafePrefixes(t *testing.T) {
+	cases := map[string]string{
+		"":                                "",
+		".":                               "",
+		"benchmarks/patch_b":              "benchmarks/patch_b",
+		"./benchmarks/patch_b/":           "benchmarks/patch_b",
+		"/abs/patch_b":                    "",
+		"../outside":                      "",
+		"C:/Users/erik/Downloads/patch_b": "C:/Users/erik/Downloads/patch_b",
+	}
+	for target, want := range cases {
+		if got := sarifBaseDir(FinalReport{TargetPath: target}); got != want {
+			t.Errorf("sarifBaseDir(%q) = %q, want %q", target, got, want)
+		}
+	}
+}
