@@ -1,0 +1,26 @@
+{
+  "version": "1.0.0",
+  "min_tokens_for_duplicate": 5,
+  "max_allowed_branches": 4,
+  "max_allowed_depth": 3,
+  "safe_literals": [
+    "\"\"",
+    "''",
+    "-1",
+    "0",
+    "1",
+    "false",
+    "none",
+    "null",
+    "true"
+  ],
+  "weights": {
+    "DUPLICATE_BUSINESS_RULE": 30,
+    "HIGH_COMPLEXITY": 15,
+    "MAGIC_LITERAL": 8
+  },
+  "thresholds": {
+    "medium": 25,
+    "high": 50
+  }
+}

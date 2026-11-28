@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>greenci — Green CI Lies</title>
+<meta name="description" content="Offline dashboard for the greenci deterministic static-analysis gate.">
+<link rel="stylesheet" href="/src/app.css">
+<link rel="icon" href="/src/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<a class="skip-link" href="#panel">Skip to content</a>
+<div class="chrome">
+<header class="topbar">
+  <div class="brand">
+    <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="1.5" y="1.5" width="21" height="21" rx="4" fill="none" stroke="currentColor" stroke-width="1.6"/>
+      <path d="M7 12.5l3.2 3.2L17 9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <span class="brand-name">greenci</span>
+    <span class="brand-sub">Green CI Lies</span>
+  </div>
+
+  <div class="controls" id="controls"></div>
+
+  <div class="topbar-right">
+    <span id="engine-pill"></span>
+    <button class="icon-btn" type="button" data-action="toggle-theme" title="Toggle light / dark" aria-label="Toggle light or dark theme">◐</button>
+  </div>
+</header>
+
+<nav class="tabs" role="tablist" aria-label="Dashboard sections" id="tabs"></nav>
+</div>
+
+<main id="panel" class="panel" role="tabpanel" tabindex="-1">
+  <p class="boot">Loading dashboard…</p>
+</main>
+
+<footer class="statusbar" id="statusbar"></footer>
+
+<noscript>
+  <p class="boot">This dashboard needs JavaScript. Everything it shows is computed by the local <code>greenci</code> server.</p>
+</noscript>
+
+<script type="module" src="/src/main.js"></script>
+</body>
+</html>

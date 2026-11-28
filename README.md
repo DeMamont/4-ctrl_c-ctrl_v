@@ -16,9 +16,8 @@ make test           # go test ./...
 make demo           # terminal report on the bundled Portal/API/Batch fixture
 make sarif          # write ./report.sarif for the VS Code SARIF Viewer
 make verify         # replay 5x and prove identical SHA-256 (100% reproducible)
-make compare        # one table: Patch A (1 site) vs Patch B (3 sites)
-make markdown       # -> review.md, a GitHub review comment
 make docker-demo    # the same demo inside the container
+make web            # local dashboard -> http://localhost:8080
 ```
 
 Without `make` (module lives in `greenci/`):
@@ -39,18 +38,11 @@ go run . --from-raw testdata/raw_report_b.json --target testdata/patch_b --verif
 ```
 
 With the analyzer engine wired in, `--from-raw` is simply dropped
-(`make demo-a`, `make demo-b`, `make compare` do exactly this and tell you when
+(`make demo-a`, `make demo-b` do exactly this and tell you when
 `analyzer/main.py` is missing):
 
 ```bash
-go run . --target ./greenci/testdata/patch_b --engine "python3 analyzer/main.py" --rules rules.json
-
-# The headline demo: the clean patch next to the risky one
-go run . --engine "python3 analyzer/main.py" \
-  --target ./greenci/testdata/patch_a --compare ./greenci/testdata/patch_b --rules rules.json
-
-# A review comment a bot could post on the pull request
-go run . --target ./greenci/testdata/patch_b --format none --markdown review.md
+go run . --target ./benchmarks/patch_b --engine "python3 analyzer/main.py" --rules rules.json
 ```
 
 ## Docker
@@ -62,6 +54,7 @@ no bind mounts — safe for judge scripts:
 make docker-build          # one-time build (~12s cold, ~3s cached)
 make docker-demo           # everything defaults to the bundled demo -> exit 0
 make docker-verify         # 5 runs inside the container, identical SHA-256
+make docker-web            # the dashboard from the image -> http://localhost:8080
 make docker-info           # what the next build will bake in
 ```
 
@@ -189,6 +182,109 @@ Two more details worth knowing:
 - The image runs as a non-root user (`uid=10001`). Add
   `--user "$(id -u):$(id -g)"` (as `make docker-engine` does) when you want the
   `--out`/`--sarif` artifacts in a bind mount owned by you.
+
+## Web dashboard
+
+`make web` serves a local dashboard on <http://localhost:8080>. It is a second
+binary (`greenci/cmd/greenci-web`) fronting the same pipeline: the UI never
+computes risk, never sorts findings and never renders Markdown or SARIF itself,
+so what a judge sees on screen is byte-for-byte what the CLI prints.
+
+```bash
+make web                          # bins the UI, analyzes the repo it sits in
+make web WEB_ADDR=127.0.0.1:9000  # somewhere else
+make docker-web                   # same thing from the image
+```
+
+Nothing in the frontend is built, bundled or downloaded: it is vanilla ES
+modules and one local CSS file. No Node, no CDN, no telemetry, no outbound
+request — open devtools and the network tab shows only requests to the server
+you just started.
+
+### Four tabs, one pipeline
+
+| Tab | Question it answers |
+| --- | --- |
+| **01 Patch Comparison** | Same green build, two patches — which one will hurt tomorrow? The verdict, the score delta and the "sites needed per change" table come from `--compare`. |
+| **02 Evidence** | Where does the risk come from? Offending lines with the violating line highlighted, the shared normalised AST, the entry points that must change together, and a simulator: pick the one site a developer edits and watch the other two go silently stale. |
+| **03 Determinism** | Is this reproducible? Re-runs the full chain N times with a fresh analyzer process per iteration, prints every SHA-256, and reports exit 0 (identical) or 3 (drift) — the CLI's own rule. |
+| **04 Exports & Rules** | What does a reviewer consume? The GitHub review comment (Markdown *and* the server-rendered HTML), SARIF 2.1.0, the canonical JSON, plus a sandbox for editing `rules.json` without touching the repository. |
+
+The rules sandbox is the only place that can change a number: edits are written
+to a private temp file (mode `0600`) that is deleted after the run, and the
+repository `rules.json` is never modified — a test asserts exactly that. Because
+that file does not outlive the request, every `reproduce_command` for a sandbox
+report names `custom-rules.json` instead of `rules.json`: replaying the command
+with the repository rules would print a different score than the one on screen.
+Save the edited JSON under that name to reproduce it offline.
+
+Sandbox rules require a live analyzer. A captured fixture report was scanned with
+the repository `rules.json`, so applying different rules to it would display a
+score those rules never produced; the server refuses with a 422 and the dashboard
+says so, rather than showing a report whose provenance is a lie.
+
+### API
+
+Every number on screen comes from one of these endpoints. All of them resolve
+their target inside `--workspace`, so a path that escapes the checkout is
+rejected before anything is read.
+
+| Endpoint | Returns |
+| --- | --- |
+| `GET /api/health` | Liveness and the resolved workspace root |
+| `GET /api/targets` | Analyzable directories plus whether the real engine is available |
+| `GET /api/rules` | `rules.json` content, SHA-256 and validity (`exists:false` when absent) |
+| `POST /api/analyze` | Canonical report + SHA-256 + gate decision + reproduce command |
+| `POST /api/compare` | The CLI's `ComparisonReport` verbatim (`--compare`) |
+| `POST /api/verify` | Per-run SHA-256 and duration, `identical`, `exit_code` (`--verify-runs`) |
+| `POST /api/simulate` | Per-site PASS/STALE/PENDING verdicts for "tomorrow's requirement" |
+| `POST /api/export/markdown` | `review.md`; `?preview=1` returns the Markdown *and* its HTML |
+| `POST /api/export/sarif` | `report.sarif` |
+| `POST /api/export/json` | The exact bytes the SHA-256 is computed over |
+
+Request bodies share one shape; every field is optional except `target`
+(`target_a`/`target_b` for `--compare`):
+
+```jsonc
+{
+  "target": "greenci/testdata/patch_b",
+  "fail_on": "high",        // none | low | medium | high | critical
+  "context": 1,             // evidence lines around a finding, 0..3
+  "runs": 5,                // --verify-runs, clamped to 2..10
+  "custom_rules": { /* ... */ }   // sandbox rules; never written to disk
+}
+```
+
+```bash
+curl -s localhost:8080/api/analyze -H 'Content-Type: application/json' \
+  -d '{"target":"greenci/testdata/patch_b","fail_on":"high"}' | jq .gate
+```
+
+### The engine is optional, and the UI says so
+
+`--engine` is probed once with `--help`; if the analyzer cannot start (no
+Python, no `tree-sitter-language-pack`) the pipeline falls back to the report
+captured from the real analyzer, and every affected panel is labelled
+`captured fixture` instead of `live analyzer`, with the reason in the warnings
+list. An air-gapped `docker run` with no mount therefore shows the real numbers
+of the bundled patches rather than an empty page — and never pretends to have
+scanned anything.
+
+### Dashboard flags
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--addr` | `:8080` | Listen address |
+| `--workspace` | `.` | Repository root; every target is resolved inside it |
+| `--rules` | `rules.json` | Rules config passed to the analyzer (read-only) |
+| `--engine` | `python3 analyzer/main.py` | Analyzer command |
+| `--engine-timeout` | `60s` | Bound on a single analyzer run |
+| `--web-dir` | `<workspace>/web` | Where the assets live |
+| `--demo` | repository patches | Bundled patches as `path[:label[:fallback]]`, comma-separated |
+
+The CLI's flags, output schemas and exit codes are untouched: `greenci` and
+`greenci-web` are separate binaries, and `docker run greenci` still runs the
+terminal report.
 
 ## Flags
 
@@ -449,5 +545,12 @@ greenci/
     runner.go                 os/exec engine runner (timeout, stderr)
     policy.go                 --fail-on threshold evaluation
     process_unix.go           process-group kill on timeout
+  internal/webapi/            JSON API: routing, target sandbox, pipeline, exports
+  cmd/greenci-web/            dashboard server (separate binary, CLI flags untouched)
   testdata/patch_b/           Portal / API / Batch demo scenario
+web/                          dashboard UI: vanilla ES modules + one CSS file
+  index.html                  the shell (four tabs, one sticky header)
+  src/main.js                 tab/state wiring, theme, status bar
+  src/views/                  one render function per tab
+rules.json                    analyzer rules; mirrored by the UI's sandbox
 ```

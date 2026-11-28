@@ -8,11 +8,14 @@
 #   make compare   - one table: Patch A (1 site) vs Patch B (3 sites)
 #   make markdown  - write review.md, a GitHub review comment
 #   make docker-demo - run the same demo inside the container
+#   make web       - serve the local dashboard on http://localhost:8080
+#   make docker-web - the same dashboard from the image, port 8080
 #
 # Targets that need the analyzer engine are guarded: they print a hint instead
 # of failing when analyzer/main.py is not present in this checkout.
 
 BIN      := bin/greenci
+WEBBIN   := bin/greenci-web
 MODULE   := greenci
 PATCH_A  := $(MODULE)/testdata/patch_a
 PATCH_B  := $(MODULE)/testdata/patch_b
@@ -24,6 +27,7 @@ OUT_JSON := report.json
 OUT_SARIF:= report.sarif
 OUT_MD   := review.md
 IMAGE    := greenci
+WEB_ADDR ?= 127.0.0.1:8080
 # SELinux hosts (Fedora/RHEL) deny container access to bind mounts unless the
 # volume is relabelled with ":z"; elsewhere the flag is a harmless no-op but is
 # left out to avoid touching the working tree's labels. Auto-detected, override
@@ -35,12 +39,16 @@ ENGINE_DEPS := $(firstword $(wildcard requirements.txt requirments.txt analyzer/
 
 .DEFAULT_GOAL := build
 
-.PHONY: all build test vet fmt verify demo demo-json sarif demo-a demo-b compare markdown engine-check docker-build docker-demo docker-verify docker-engine docker-compare docker-markdown docker-info docker-offline docker-offline-verify clean
+.PHONY: all build test vet fmt verify demo demo-json sarif demo-a demo-b compare markdown engine-check web web-build docker-build docker-demo docker-verify docker-engine docker-compare docker-markdown docker-web docker-info docker-offline docker-offline-verify clean
 
 all: build test
 
 build:
 	cd $(MODULE) && go build -trimpath -o ../$(BIN) .
+
+# The dashboard is a second binary: the CLI keeps its flags and exit codes.
+web-build:
+	cd $(MODULE) && go build -trimpath -o ../$(WEBBIN) ./cmd/greenci-web
 
 test:
 	cd $(MODULE) && go test -count=1 ./...
@@ -129,6 +137,26 @@ docker-markdown: docker-build
 		--target $(PATCH_B) --rules rules.json --format none --markdown $(OUT_MD) \
 		--engine "python3 analyzer/main.py"
 	@echo "wrote $(OUT_MD)"
+
+# The local dashboard: the CLI pipeline behind a JSON API, plus the static UI.
+# Opens on http://$(WEB_ADDR); the analyzer is optional (captured fixtures take
+# over automatically and every tab says so).
+web: web-build
+	$(WEBBIN) --addr $(WEB_ADDR) --workspace . --engine "$(ENGINE)" --rules $(RULES)
+
+# The same dashboard from the image. It carries the analyzer, its grammars, the
+# rules file and the baked fixtures, so every tab works without a mount or an
+# outbound connection. Publishing a port needs the default network (a published
+# port is unreachable under --network none); the dashboard itself still makes no
+# network calls. Bound to loopback on purpose: it can read targets in the mount.
+docker-web: docker-build
+	docker run --rm -p $(WEB_ADDR):8080 \
+		--user "$(shell id -u):$(shell id -g)" \
+		-v "$(PWD):/workspace$(DOCKER_VOL_OPTS)" \
+		--entrypoint /usr/local/bin/greenci-web $(IMAGE) \
+		--addr 0.0.0.0:8080 --workspace /workspace \
+		--engine "python3 analyzer/main.py" --rules rules.json
+	@echo "dashboard: http://$(WEB_ADDR)"
 
 # Info for the handoff: what the image will bake in on the next build.
 docker-info:

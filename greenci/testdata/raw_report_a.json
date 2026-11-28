@@ -1,0 +1,24 @@
+{
+  "target": "greenci/testdata/patch_a",
+  "risk_score": 0,
+  "risk_level": "LOW",
+  "passed_gate": true,
+  "summary": "Maintainability risk: LOW (0/100). Findings: 0, duplicate clusters: 0.",
+  "metrics": {
+    "duplication_count": 0,
+    "max_nesting_depth": 1,
+    "magic_numbers": 0,
+    "diff_bloat_ratio": 0.0,
+    "empty_test_asserts": 0
+  },
+  "findings": [],
+  "metadata": {
+    "tool_version": "0.1.0",
+    "rules_version": "1.0.0",
+    "rules_hash": "3cacdc013d0db532",
+    "analyzed_files_count": 4,
+    "languages_detected": [
+      "typescript"
+    ]
+  }
+}

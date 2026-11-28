@@ -11,6 +11,10 @@ RUN cd greenci && go mod download
 
 COPY greenci/ ./greenci/
 RUN cd greenci && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/greenci .
+# The dashboard binary ships next to the CLI. The CLI stays the entrypoint, so
+# `docker run greenci` behaves exactly as before; `--entrypoint greenci-web`
+# starts the HTTP server instead.
+RUN cd greenci && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/greenci-web ./cmd/greenci-web
 
 # ---- engine dependencies stage ---------------------------------------------
 # Debian slim (glibc), not Alpine/musl. This matters for the planned analyzer
@@ -119,7 +123,12 @@ exec greenci "$@"
 SH
 
 COPY --from=builder /out/greenci /usr/local/bin/greenci
+COPY --from=builder /out/greenci-web /usr/local/bin/greenci-web
 COPY --chown=greenci:greenci greenci/testdata/ /app/testdata/
+# The dashboard assets are read from disk per request, so editing the UI in the
+# image - or bind-mounting a checkout over /workspace - needs no rebuild.
+COPY --chown=greenci:greenci web/ /app/web/
+COPY --chown=greenci:greenci rules.json /app/rules.json
 
 # /workspace is the mount point for the analyzed repository, so the defaults
 # --engine "python3 analyzer/main.py" and --rules rules.json resolve against the
@@ -135,5 +144,12 @@ LABEL org.opencontainers.image.title="greenci" \
 
 # Engine-free default: the bundled fixture + demo sources, no mounts required.
 # Absolute paths keep it working from any WORKDIR.
+#
+# The dashboard is opt-in and never changes what `docker run greenci` does:
+#   docker run --rm -p 127.0.0.1:8080:8080 --network none \
+#     -v "$PWD:/workspace" --entrypoint /usr/local/bin/greenci-web greenci \
+#     --addr 0.0.0.0:8080 --workspace /workspace
+# With no mount it falls back to the baked fixtures under /app, so the UI works
+# air-gapped out of the box.
 ENTRYPOINT ["/usr/local/bin/greenci-entrypoint"]
 CMD ["--from-raw", "/app/testdata/raw_report_b.json", "--target", "/app/testdata/patch_b"]

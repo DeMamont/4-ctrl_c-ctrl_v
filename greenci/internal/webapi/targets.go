@@ -1,0 +1,172 @@
+package webapi
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Target is one analyzable directory the dashboard offers.
+type Target struct {
+	// Path is the workspace-relative, forward-slash path used in every request.
+	Path string `json:"path"`
+	// Label is the short name shown in the UI.
+	Label string `json:"label"`
+	// Kind groups the target: "benchmark" or "fixture".
+	Kind string `json:"kind"`
+	// EngineReady reports whether the real analyzer can run on this target;
+	// otherwise a captured fixture report is used.
+	EngineReady bool `json:"engine_ready"`
+}
+
+// fixtureTargets are the committed demo patches with their captured reports.
+// They are always offered, so the whole dashboard stays usable air-gapped.
+func (s *Server) demoTargets() []DemoTarget {
+	return s.demo
+}
+
+// Targets lists the analyzable directories, preferring benchmarks/* when the
+// analyzer branch is checked out next to ours.
+func (s *Server) Targets() []Target {
+	status := s.engineStatus()
+	out := make([]Target, 0, 8)
+	seen := make(map[string]struct{})
+
+	add := func(rel, label, kind string) {
+		if _, ok := seen[rel]; ok {
+			return
+		}
+		seen[rel] = struct{}{}
+		out = append(out, Target{
+			Path:        rel,
+			Label:       label,
+			Kind:        kind,
+			EngineReady: status.Available,
+		})
+	}
+
+	for _, dir := range s.benchmarkDirs() {
+		add(dir, "benchmark / "+filepath.Base(dir), "benchmark")
+	}
+	for _, fixture := range s.demoTargets() {
+		if s.isDir(fixture.Path) {
+			add(cleanRel(fixture.Path), fixture.Label, "fixture")
+		}
+	}
+	return out
+}
+
+// benchmarkDirs finds benchmarks/* directories, which is where the analyzer
+// team keeps its own fixtures.
+func (s *Server) benchmarkDirs() []string {
+	entries, err := os.ReadDir(filepath.Join(s.workspace, "benchmarks"))
+	if err != nil {
+		return nil
+	}
+	var dirs []string
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		dirs = append(dirs, "benchmarks/"+entry.Name())
+	}
+	sort.Strings(dirs)
+	return dirs
+}
+
+func (s *Server) isDir(rel string) bool {
+	info, err := os.Stat(filepath.Join(s.workspace, filepath.FromSlash(rel)))
+	return err == nil && info.IsDir()
+}
+
+// resolveTarget maps a request path onto an absolute directory inside the
+// workspace. Anything that escapes the root, or is not a directory, is
+// rejected: the server must never read outside the checkout.
+func (s *Server) resolveTarget(raw string) (rel string, abs string, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", errors.New("target is required")
+	}
+	if strings.ContainsRune(trimmed, '\x00') {
+		return "", "", errors.New("target contains a NUL byte")
+	}
+
+	candidate := filepath.FromSlash(trimmed)
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(s.workspace, candidate)
+	}
+	candidate = filepath.Clean(candidate)
+	if resolved, err := filepath.EvalSymlinks(candidate); err == nil {
+		candidate = resolved
+	}
+
+	relPath, err := filepath.Rel(s.workspace, candidate)
+	if err != nil {
+		return "", "", fmt.Errorf("resolving target %q: %w", trimmed, err)
+	}
+	if relPath == "." {
+		// Analyzing the whole checkout would pull in vendor code and the
+		// analyzer's own sources; require an explicit subdirectory.
+		return "", "", errors.New("target must be a subdirectory of the workspace root")
+	}
+	if relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
+		return "", "", fmt.Errorf("target %q is outside the workspace", trimmed)
+	}
+
+	info, err := os.Stat(candidate)
+	if err != nil {
+		return "", "", fmt.Errorf("target %q is not accessible: %w", trimmed, err)
+	}
+	if !info.IsDir() {
+		return "", "", fmt.Errorf("target %q is not a directory", trimmed)
+	}
+
+	return filepath.ToSlash(relPath), candidate, nil
+}
+
+// probeEngine reports whether the analyzer can actually start. It never runs a
+// real scan: `--help` proves the runtime and the tree-sitter grammars load,
+// which is exactly the failure mode an air-gapped demo hits.
+func probeEngine(workspace, engineCmd string) EngineStatus {
+	status := EngineStatus{Command: engineCmd, Mode: "fixture"}
+
+	parts := strings.Fields(engineCmd)
+	if len(parts) == 0 {
+		status.Detail = "no analyzer command configured"
+		return status
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, parts[0], append(append([]string{}, parts[1:]...), "--help")...)
+	cmd.Dir = workspace
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		status.Detail = strings.TrimSpace(stderr.String())
+		if status.Detail == "" {
+			status.Detail = fmt.Sprintf("%s --help failed: %v", engineCmd, err)
+		}
+		status.Detail = truncate(status.Detail, 800)
+		return status
+	}
+
+	status.Available = true
+	status.Mode = "engine"
+	return status
+}
+
+func truncate(s string, limit int) string {
+	runes := []rune(strings.TrimSpace(s))
+	if len(runes) <= limit {
+		return string(runes)
+	}
+	return string(runes[:limit]) + "…"
+}
