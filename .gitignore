@@ -1,0 +1,9 @@
+# Build artifacts
+/bin/
+/report.json
+/report.sarif
+
+# Go workspace leftovers
+greenci/greenci
+*.test
+*.out

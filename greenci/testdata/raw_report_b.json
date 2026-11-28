@@ -1,0 +1,46 @@
+{
+  "target_path": "testdata/patch_b",
+  "risk_score": 84,
+  "risk_level": "HIGH",
+  "metrics": {
+    "duplication_count": 3,
+    "max_nesting_depth": 2,
+    "magic_numbers": 0,
+    "diff_bloat_ratio": 1.0,
+    "empty_test_asserts": 1
+  },
+  "findings": [
+    {
+      "rule_id": "RULE_FRAGMENTATION",
+      "rule_hash": "9f2c1a",
+      "severity": "HIGH",
+      "weight": 45,
+      "message": "The order dispatch eligibility rule is re-implemented in three independent places.",
+      "impact": "A new requirement (e.g. \"require a shipping label\") applied to the portal leaves the api and batch paths unprotected.",
+      "business_rule": "Order dispatch eligibility (o => o.ready && !o.hold)",
+      "rule_definitions": 3,
+      "entry_points": ["batch", "portal", "api"],
+      "location": {
+        "file": "src/portal.ts",
+        "start_line": 2,
+        "end_line": 2
+      },
+      "related_locations": [
+        { "file": "src/api.ts", "start_line": 4, "end_line": 4 },
+        { "file": "src/batch.ts", "start_line": 2, "end_line": 2 }
+      ]
+    },
+    {
+      "rule_id": "EMPTY_TEST_ASSERT",
+      "severity": "MEDIUM",
+      "weight": 20,
+      "message": "Test asserts nothing, so it passes no matter what the code does.",
+      "impact": "Green CI hides regressions instead of catching them.",
+      "location": {
+        "file": "src/portal.ts",
+        "start_line": 5,
+        "end_line": 5
+      }
+    }
+  ]
+}

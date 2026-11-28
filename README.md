@@ -1,3 +1,316 @@
 # 4-ctrl_c-ctrl_v
+
 Hackathon repository for challenge 4, team ctrl_c&amp;&amp;ctrl_v.
-TEST
+
+`greenci` turns a raw analyzer report into a deterministic, evidence-backed
+architectural risk report — terminal, JSON, and SARIF.
+
+## Quick start
+
+The repository root ships a `Makefile` with portable "aliases", so the same
+commands work for everyone without shell configuration:
+
+```bash
+make build          # compile -> ./bin/greenci
+make test           # go test ./...
+make demo           # terminal report on the bundled Portal/API/Batch fixture
+make sarif          # write ./report.sarif for the VS Code SARIF Viewer
+make verify         # replay 5x and prove identical SHA-256 (100% reproducible)
+make docker-demo    # the same demo inside the container
+```
+
+Without `make` (module lives in `greenci/`):
+
+```bash
+cd greenci
+go test ./...                       # unit + fixture tests
+
+# Demo on the Patch A/B benchmark data (no engine needed)
+go run . --from-raw testdata/raw_report_b.json --target testdata/patch_b
+
+# JSON + SARIF for the VS Code SARIF Viewer
+go run . --from-raw testdata/raw_report_b.json --target testdata/patch_b \
+  --sarif report.sarif --out report.json
+
+# Reproducibility proof: rebuild N times, fail (exit 3) on any hash drift
+go run . --from-raw testdata/raw_report_b.json --target testdata/patch_b --verify-runs 5
+```
+
+With the analyzer engine wired in, `--from-raw` is simply dropped
+(`make demo-a`, `make demo-b` do exactly this and tell you when
+`analyzer/main.py` is missing):
+
+```bash
+go run . --target ./benchmarks/patch_b --engine "python3 analyzer/main.py" --rules rules.json
+```
+
+## Docker
+
+The image bundles the CLI and the fixtures, so the demo runs with no engine and
+no bind mounts — safe for judge scripts:
+
+```bash
+make docker-build          # one-time build (~12s cold, ~3s cached)
+make docker-demo           # everything defaults to the bundled demo -> exit 0
+make docker-verify         # 5 runs inside the container, identical SHA-256
+make docker-info           # what the next build will bake in
+```
+
+The binary is a static `CGO_ENABLED=0` build; the runtime stage is
+`python:3.12-slim` (~180 MB, mostly Python).
+
+### The engine stack is Python + `tree-sitter-language-pack`
+
+That combination is fully supported, and the Dockerfile is already built around
+it. Three facts, all measured on this machine rather than assumed:
+
+| | `python:3.12-slim` (used) | `alpine:3.20` |
+| --- | --- | --- |
+| Wheel for `tree-sitter-language-pack` | `cp311-abi3-manylinux_2_34` ✔ | none — source build |
+| Install time | **4 s** | **163 s** (needs `gcc`, `musl-dev`, `python3-dev`) |
+| Grammar load at runtime | 49–211 ms | works, but you pay the build |
+
+The only published wheels are **manylinux/glibc**. On musl, pip falls back to
+compiling every grammar. Debian slim also gives you `pip` out of the box, while
+`apk`'s `py3-pip` is PEP 668-managed and needs `--break-system-packages`.
+
+### Grammars are baked in — the container runs fully offline
+
+`tree-sitter-language-pack` is a Rust loader that **downloads grammar bundles on
+first use** into `XDG_CACHE_HOME`. Left alone that means the first container run
+needs network access, and under a non-root user it dies with
+`Permission denied ... /.cache`. Both are handled at build time:
+
+```dockerfile
+RUN PYTHONPATH=/opt/engine/lib/python3.12/site-packages python3 - <<'PY'
+from tree_sitter_language_pack import prefetch
+prefetch(["typescript", "tsx", "javascript"])
+PY
+```
+
+and the cache tree is then made read-only `0755/0644`. That read-only shape is
+required, not cosmetic: the library **refuses** a cache that is group- or
+other-writable (`Refusing to use cache directory ... (mode 777)`) and never needs
+to write when the grammars are already present.
+
+Verified end-to-end with `--network none` and `--user $(id -u):$(id -g)` (the
+way `make docker-engine` runs), using a real tree-sitter analyzer:
+
+```
+run 1/5  sha256=8fcb00f7…
+run 5/5  sha256=8fcb00f7…
+determinism: OK — 5 runs produced identical output
+```
+
+So the full chain — tree-sitter parse + rules + our builder + renderer — is
+reproducible inside the image with no network.
+
+### Engine dependencies are auto-detected
+
+`requirements.txt` at the repo root, or `analyzer/requirements.txt`, is picked up
+and installed into an isolated `/opt/engine` prefix with no Dockerfile edit. The
+prefix is made importable through a `.pth` file rather than `PYTHONPATH`, so a
+mounted analyzer cannot accidentally shadow it.
+
+```bash
+printf 'tree-sitter-language-pack==1.28.0\n' > requirements.txt
+make docker-build && make docker-info
+```
+
+Until the manifest exists the stage is a no-op and the image only does the
+engine-free demo, so `make docker-build` works on the current checkout. Two
+things still need a human decision:
+
+- **Node instead of Python** (Babel / TS Compiler API) changes the base image to
+  `node:22-slim` + `npm ci`. Not auto-detectable.
+- **Extra grammars** beyond TS/TSX/JS: add them to the `prefetch([...])` list, or
+  the first use of that language will try to download at runtime.
+
+### Running the real engine in the container
+
+`/workspace` is the working directory, so the defaults
+(`--engine "python3 analyzer/main.py"`, `--rules rules.json`) resolve against the
+mounted checkout with no path rewriting:
+
+```bash
+make docker-engine
+# == docker run --rm --user "$(id -u):$(id -g)" \
+#      -v "$PWD:/workspace$(DOCKER_VOL_OPTS)" greenci \
+#      --target benchmarks/patch_b --rules rules.json --engine "python3 analyzer/main.py"
+```
+
+`DOCKER_VOL_OPTS` is auto-detected: `:z` on SELinux hosts (`getenforce` says
+*Enforcing*), empty elsewhere so the working tree's labels are left alone.
+Override it per run — `make docker-engine DOCKER_VOL_OPTS=` — if needed.
+
+Any arguments you pass **replace** the bundled defaults (`ENTRYPOINT` + `CMD`
+semantics), so a bare `docker run --rm greenci` gives the demo while
+`docker run --rm greenci --format json` would instead try the engine. Spell out
+the demo inputs when you want the engine-free fixture with other flags:
+
+```bash
+docker run --rm greenci --from-raw /app/testdata/raw_report_b.json \
+  --target /app/testdata/patch_b --format json --out /tmp/report.json
+```
+
+Two more details worth knowing:
+
+- Paths inside the engine report stay relative to `--target`, exactly as on the
+  host, so the same fixtures work in both places.
+- The image runs as a non-root user (`uid=10001`). Add
+  `--user "$(id -u):$(id -g)"` (as `make docker-engine` does) when you want the
+  `--out`/`--sarif` artifacts in a bind mount owned by you.
+
+## Flags
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--target` | `.` | Analyzed repository or patch directory |
+| `--rules` | `rules.json` | Rules config path passed to the engine |
+| `--engine` | `python3 analyzer/main.py` | Engine command; the runtime is swappable |
+| `--engine-timeout` | `30s` | Hard limit per engine run |
+| `--from-raw` | – | Read a captured engine report instead of running the engine |
+| `--format` | `text` | `text`, `json`, `both`, or `none` (artifacts only) |
+| `--out` | – | Write the JSON report to this path |
+| `--sarif` | – | Write a SARIF 2.1.0 log for the VS Code SARIF Viewer |
+| `--verify-runs` | `0` | Rebuild N times and compare SHA-256 hashes |
+| `--context` | `1` | Context lines around each evidence range |
+| `--fail-on` | `none` | Fail with exit 1 when the risk reaches `low`/`medium`/`high`/`critical` |
+| `--no-color` | `false` | Disable ANSI colours (auto-off when stdout is not a TTY) |
+
+Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Report produced. **A HIGH/CRITICAL risk level still exits 0** unless `--fail-on` asks otherwise |
+| `1` | `--fail-on` policy triggered (e.g. `--fail-on high` on a HIGH report) |
+| `2` | Operational error: bad flags, engine failure, unreadable report, missing target |
+| `3` | `--verify-runs` detected non-deterministic output |
+
+This split keeps `docker run` and judge scripts from looking like a crash when
+the report is genuinely alarming: the risk lives in the report, the exit code
+only changes when you opt in with `--fail-on`.
+
+### What `--verify-runs N` actually proves
+
+It re-runs the **whole chain** N times. With no `--from-raw` the external engine
+(`--engine`, i.e. AST + rules) is executed again on **every** iteration, and a
+fresh snippet reader is created each time, so nothing from run 1 can leak into
+run 2. The compared SHA-256 therefore covers engine + builder + renderer, not
+just the Go formatter — a non-deterministic analyzer is caught too:
+
+```
+$ greenci --engine ./engine.sh --target . --verify-runs 3
+run 1/3  sha256=04f8b352…
+run 2/3  sha256=f245b1d6…
+greenci: non-deterministic output detected: …  -> exit 3
+```
+
+`TestVerifyRunsCallsEngineEveryIteration` in
+[`greenci/main_test.go`](greenci/main_test.go) asserts the engine is invoked N
+times (not once), so this cannot silently regress into a cached `RawReport`.
+
+## Engine contract (`RawReport`)
+
+The engine emits one JSON object. Findings describing the *same* duplicated
+business rule must be grouped into a single incident (optionally sharing
+`rule_hash`) and must report how many independent definitions exist, so the
+report can express **change amplification**.
+
+```json
+{
+  "risk_score": 84,
+  "risk_level": "HIGH",
+  "metrics": { "duplication_count": 3, "max_nesting_depth": 2, "magic_numbers": 0,
+               "diff_bloat_ratio": 1.0, "empty_test_asserts": 1 },
+  "findings": [
+    {
+      "rule_id": "RULE_FRAGMENTATION",
+      "rule_hash": "9f2c1a",
+      "severity": "HIGH",
+      "weight": 45,
+      "message": "The order dispatch eligibility rule is re-implemented in three independent places.",
+      "impact": "A new requirement applied to the portal leaves api and batch unprotected.",
+      "business_rule": "Order dispatch eligibility (o => o.ready && !o.hold)",
+      "rule_definitions": 3,
+      "entry_points": ["portal", "api", "batch"],
+      "location": { "file": "src/portal.ts", "start_line": 2, "end_line": 2 },
+      "related_locations": [
+        { "file": "src/api.ts", "start_line": 4, "end_line": 4 },
+        { "file": "src/batch.ts", "start_line": 2, "end_line": 2 }
+      ]
+    }
+  ]
+}
+```
+
+`rule_definitions` is the "Sites needed to update this rule" number and
+`entry_points` drives the affected-surface list in both the terminal report and
+SARIF properties. Paths are relative to `--target`.
+
+### For the engine side (Participants 1–2)
+
+A file that is valid for this CLI is checked in at
+[`greenci/testdata/raw_report_b.json`](greenci/testdata/raw_report_b.json) — use
+it as the reference shape. The bridge is tolerant, not brittle:
+
+- **Required per finding:** `rule_id`, `severity`, `location.file`.
+- **Required top level:** `risk_score` (0–100) and `risk_level`.
+- **Recommended:** `rule_hash` (groups occurrences of one business rule),
+  `business_rule`, `rule_definitions`, `entry_points`, `related_locations`.
+- **Missing fields never abort the run:** the finding is reported with a warning
+  on stderr, so a half-finished engine still produces a usable report.
+- Ordered determinism is ours: findings are sorted and normalised regardless of
+  the order the engine emitted them, so `--verify-runs` stays stable.
+- Paths must stay inside `--target`; anything escaping it is rejected.
+- **stderr is yours, stdout is ours:** diagnostics/tracebacks go to stderr (they
+  are surfaced verbatim in our error message), stdout must be one clean JSON
+  object. Anything extra on stdout breaks decoding.
+- **Determinism starts on your side.** `--verify-runs` re-runs your analyzer and
+  compares hashes, so anything varying between runs shows up as drift. Concretely:
+  sort findings before printing, do not embed timestamps/absolute paths/durations,
+  and iterate files in sorted order. Our builder re-sorts everything it can, but
+  a `risk_score` computed from an unordered `set` will still flap.
+- **`get_parser("typescript")` must not hit the network at scan time.** If you
+  use `tree-sitter-language-pack`, either prefetch in the image (already done in
+  our Dockerfile for `typescript`, `tsx`, `javascript`) or add your languages to
+  that `prefetch([...])` list. A container run with `--network none` is the test.
+
+### Integration checklist (send to Participants 1, 2 and 4)
+
+1. **How do we start your analyzer?** Exact command (`python3 analyzer/main.py`
+   or `node analyzer/main.js`) and the dependency manifest (`requirements.txt`
+   or `package.json`). A root `requirements.txt` is auto-baked into the image
+   together with the tree-sitter grammars; a Node stack needs one base-image
+   swap in the Dockerfile.
+   *Confirmed for Python + `tree-sitter-language-pack`: supported as-is, image
+   runs the pipeline offline in a non-root container.*
+2. **Are the benchmark folders exactly** `benchmarks/patch_a` and
+   `benchmarks/patch_b`? `make demo-a`, `make demo-b` and `make docker-engine`
+   are wired to those paths.
+3. **Is all of your diagnostics on stderr**, with only the JSON report on
+   stdout? That is what makes the error messages readable and the JSON decodable.
+
+Already done on this side: CLI, tests, SARIF, Docker, determinism proof — all
+waiting on the engine output. The reference shape is
+[`greenci/testdata/raw_report_b.json`](greenci/testdata/raw_report_b.json).
+
+## Layout
+
+```
+Makefile                      portable aliases (build/test/demo/sarif/verify/docker)
+Dockerfile                    multi-stage; bakes requirements.txt + tree-sitter grammars
+greenci/
+  main.go                     CLI flags, orchestration, --verify-runs, --fail-on
+  internal/greenci/
+    types.go                  engine + final report contract
+    evidence.go               cached, bounds-safe snippet extraction
+    report.go                 build + deterministic normalisation
+    json.go                   HTML-unescaped JSON rendering
+    terminal.go               ANSI/TTY-aware risk report
+    sarif.go                  SARIF 2.1.0 export
+    runner.go                 os/exec engine runner (timeout, stderr)
+    policy.go                 --fail-on threshold evaluation
+    process_unix.go           process-group kill on timeout
+  testdata/patch_b/           Portal / API / Batch demo scenario
+```
