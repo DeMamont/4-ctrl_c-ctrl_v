@@ -107,10 +107,13 @@ reproducible inside the image with no network.
 
 ### Engine dependencies are auto-detected
 
-`requirements.txt` at the repo root, or `analyzer/requirements.txt`, is picked up
-and installed into an isolated `/opt/engine` prefix with no Dockerfile edit. The
-prefix is made importable through a `.pth` file rather than `PYTHONPATH`, so a
-mounted analyzer cannot accidentally shadow it.
+A requirements file at the repo root, or in `analyzer/`, is picked up and
+installed into an isolated `/opt/engine` prefix with no Dockerfile edit. Both
+spellings are accepted (`requirements.txt` **and** `requirments.txt`) because the
+analyzer branch currently ships the misspelled one — a rename must never
+silently disable the install. The prefix is made importable through a `.pth`
+file rather than `PYTHONPATH`, so a mounted analyzer cannot accidentally shadow
+it.
 
 ```bash
 printf 'tree-sitter-language-pack==1.28.0\n' > requirements.txt
@@ -125,6 +128,23 @@ things still need a human decision:
   `node:22-slim` + `npm ci`. Not auto-detectable.
 - **Extra grammars** beyond TS/TSX/JS: add them to the `prefetch([...])` list, or
   the first use of that language will try to download at runtime.
+
+### Why there is an entrypoint wrapper
+
+`tree-sitter-language-pack` takes a download lock **inside** `XDG_CACHE_HOME`
+even when every requested grammar is already baked into the image. The build-time
+cache is root-owned and read-only, so a non-root run — in particular
+`--user $(id -u):$(id -g)` — fails with
+`Download cache lock error: ... Permission denied`.
+
+A uid cannot be known at build time, so `/usr/local/bin/greenci-entrypoint`
+copies the baked cache into `$TMPDIR/greenci-cache-$(id -u)` on first run and
+points `XDG_CACHE_HOME` there. The copy is made as the runtime user, so the lock
+file is writable and nothing in the image has to be world-writable. If the cache
+is already present for that uid the copy is skipped, keeping repeated runs fast.
+
+This is transparent: `docker run --rm greenci` still runs the engine-free demo,
+and commands that never touch the analyzer pay only one `test -d`.
 
 ### Running the real engine in the container
 
@@ -307,14 +327,18 @@ it as the reference shape. The bridge is tolerant, not brittle:
 
 1. **How do we start your analyzer?** Exact command (`python3 analyzer/main.py`
    or `node analyzer/main.js`) and the dependency manifest (`requirements.txt`
-   or `package.json`). A root `requirements.txt` is auto-baked into the image
-   together with the tree-sitter grammars; a Node stack needs one base-image
-   swap in the Dockerfile.
-   *Confirmed for Python + `tree-sitter-language-pack`: supported as-is, image
-   runs the pipeline offline in a non-root container.*
+   or `package.json`). A requirements file at the repo root or in `analyzer/` is
+   auto-baked into the image together with the tree-sitter grammars; a Node
+   stack needs one base-image swap in the Dockerfile.
+   *Verified against the real analyzer branch: Python +
+   `tree-sitter-language-pack` runs the full chain offline in a non-root
+   container, 5/5 identical hashes. Note its manifest is named
+   `requirments.txt` — accepted, but please rename it.*
 2. **Are the benchmark folders exactly** `benchmarks/patch_a` and
    `benchmarks/patch_b`? `make demo-a`, `make demo-b` and `make docker-engine`
-   are wired to those paths.
+   are wired to those paths. The analyzer currently emits `src/...` paths only
+   for `greenci/testdata/patch_b`, so the `benchmarks/` demo targets are still
+   unproven.
 3. **Is all of your diagnostics on stderr**, with only the JSON report on
    stdout? That is what makes the error messages readable and the JSON decodable.
 

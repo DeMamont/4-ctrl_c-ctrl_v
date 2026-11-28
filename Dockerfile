@@ -19,8 +19,10 @@ RUN cd greenci && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/gree
 # (~163s, needs gcc + musl-dev + python3-dev) instead of a 4s wheel install.
 #
 # The manifest is optional. Until the analyzer is merged this stage is a no-op;
-# as soon as requirements.txt appears at the repo root or in analyzer/, the
+# as soon as a requirements file appears at the repo root or in analyzer/, the
 # engine's dependencies and grammars are baked in with no Dockerfile edit.
+# Both spellings are accepted: the analyzer branch currently ships
+# `requirments.txt`, and a rename should not silently disable the install.
 FROM python:3.12-slim AS engine-deps
 
 WORKDIR /ctx
@@ -33,7 +35,8 @@ COPY . .
 RUN set -eux; \
     mkdir -p /opt/engine; \
     installed=0; \
-    for req in /ctx/requirements.txt /ctx/analyzer/requirements.txt; do \
+    for req in /ctx/requirements.txt /ctx/analyzer/requirements.txt \
+               /ctx/requirments.txt /ctx/analyzer/requirments.txt; do \
         if [ -f "$req" ]; then \
             echo "installing engine dependencies from $req"; \
             pip install --no-cache-dir --prefix=/opt/engine -r "$req"; \
@@ -90,9 +93,30 @@ RUN set -eux; \
     chown greenci:greenci /workspace
 
 ENV PATH=/opt/engine/bin:$PATH \
+    GREENCI_BAKED_CACHE=/opt/engine/cache \
     XDG_CACHE_HOME=/opt/engine/cache \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
+
+# tree-sitter-language-pack takes a download lock inside XDG_CACHE_HOME even
+# when every requested grammar is already baked in, so the runtime user must be
+# able to write there. The image cache is root-owned and read-only, and with
+# `--user $(id -u):$(id -g)` the uid is not even known at build time, so the
+# entrypoint copies the baked cache into a per-uid writable directory. Copying
+# as the runtime user makes the new files owned by that user.
+COPY --chmod=0755 <<'SH' /usr/local/bin/greenci-entrypoint
+#!/bin/sh
+set -e
+if [ -d "${GREENCI_BAKED_CACHE:-/nonexistent}" ]; then
+    run_cache="${TMPDIR:-/tmp}/greenci-cache-$(id -u)"
+    if [ ! -d "$run_cache" ]; then
+        mkdir -p "$run_cache"
+        cp -R "$GREENCI_BAKED_CACHE/." "$run_cache/"
+    fi
+    export XDG_CACHE_HOME="$run_cache"
+fi
+exec greenci "$@"
+SH
 
 COPY --from=builder /out/greenci /usr/local/bin/greenci
 COPY --chown=greenci:greenci greenci/testdata/ /app/testdata/
@@ -111,5 +135,5 @@ LABEL org.opencontainers.image.title="greenci" \
 
 # Engine-free default: the bundled fixture + demo sources, no mounts required.
 # Absolute paths keep it working from any WORKDIR.
-ENTRYPOINT ["greenci"]
+ENTRYPOINT ["/usr/local/bin/greenci-entrypoint"]
 CMD ["--from-raw", "/app/testdata/raw_report_b.json", "--target", "/app/testdata/patch_b"]
