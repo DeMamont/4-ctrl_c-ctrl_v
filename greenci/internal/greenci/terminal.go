@@ -136,6 +136,9 @@ func printMetrics(w io.Writer, m Metrics, p Palette) {
 
 // changeAmplification turns a duplicated-rule finding into the business-risk
 // sentence the judges care about: how many coordinated edits a change requires.
+//
+// The wording matters: if only one site is updated the *other* sites keep the
+// old behaviour, so naming every entry point as stale would be wrong.
 func changeAmplification(f FinalFinding) string {
 	if f.RuleDefinitions < 2 {
 		return ""
@@ -143,10 +146,20 @@ func changeAmplification(f FinalFinding) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "This rule is defined independently in %d places, so a single change must be repeated %d times.",
 		f.RuleDefinitions, f.RuleDefinitions)
-	if len(f.EntryPoints) > 0 {
-		fmt.Fprintf(&b, " If a new requirement lands and only one definition is updated, %s silently keep the old behaviour.",
-			strings.Join(f.EntryPoints, ", "))
+
+	if len(f.EntryPoints) < 2 {
+		return b.String()
 	}
+	// EntryPoints are sorted, so picking the first is deterministic.
+	updated := f.EntryPoints[0]
+	stale := f.EntryPoints[1:]
+	if len(stale) == 1 {
+		fmt.Fprintf(&b, " If a new requirement lands and only %s is updated, %s silently keeps the old behaviour.",
+			updated, stale[0])
+		return b.String()
+	}
+	fmt.Fprintf(&b, " If a new requirement lands and only %s is updated, the other %d entry points (%s) silently keep the old behaviour.",
+		updated, len(stale), strings.Join(stale, ", "))
 	return b.String()
 }
 
@@ -199,4 +212,19 @@ func wrap(text string, limit int) []string {
 		return []string{""}
 	}
 	return out
+}
+
+// PrintReproduceHint appends the "verify this yourself" footer.
+//
+// It is rendered separately from PrintTerminal because the command depends on
+// the CLI invocation, not on the report, and it must never appear in the JSON
+// output both renderers share.
+func PrintReproduceHint(w io.Writer, command string, p Palette) {
+	if strings.TrimSpace(command) == "" {
+		return
+	}
+	fmt.Fprintf(w, "\n%s%s%s\n", p.Bold, "Reproduce & verify determinism:", p.Reset)
+	for _, line := range wrap(command, width-1) {
+		fmt.Fprintf(w, "  %s%s%s\n", p.Dim, line, p.Reset)
+	}
 }

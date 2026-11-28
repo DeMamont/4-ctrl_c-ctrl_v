@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -73,6 +74,8 @@ func run(args []string) error {
 	contextLines := fs.Int("context", 1, "Context lines around each evidence range")
 	failOn := fs.String("fail-on", "none", "Exit 1 when the risk reaches this level: none | low | medium | high | critical")
 	noColor := fs.Bool("no-color", false, "Disable ANSI colours (auto-disabled when stdout is not a terminal)")
+	compareTo := fs.String("compare", "", "Compare --target against this second target and print a side-by-side verdict")
+	markdownFile := fs.String("markdown", "", "Optional path to save a GitHub-flavoured Markdown review comment")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -98,21 +101,24 @@ func run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	build := func() (greenci.FinalReport, []byte, []string, error) {
-		raw, err := loadRaw(ctx, *fromRaw, *engineCmd, *target, *rules, *engineTimeout)
+	// buildOne runs the whole chain for one target. It takes the target and the
+	// optional raw report as parameters so --compare can reuse it verbatim
+	// instead of duplicating the engine/reader/normaliser wiring.
+	buildOne := func(target, rawPath string) (greenci.FinalReport, []byte, []string, error) {
+		raw, err := loadRaw(ctx, rawPath, *engineCmd, target, *rules, *engineTimeout)
 		if err != nil {
 			return greenci.FinalReport{}, nil, nil, err
 		}
 
 		// A fresh reader per run keeps --verify-runs honest: no cached file
 		// contents can hide a difference between runs.
-		reader, err := greenci.NewSnippetReader(*target)
+		reader, err := greenci.NewSnippetReader(target)
 		if err != nil {
 			return greenci.FinalReport{}, nil, nil, err
 		}
 
 		report, warnings := greenci.Build(reader, raw, greenci.BuildOptions{
-			DisplayTarget: *target,
+			DisplayTarget: target,
 			ContextLines:  *contextLines,
 		})
 
@@ -121,6 +127,20 @@ func run(args []string) error {
 			return greenci.FinalReport{}, nil, nil, fmt.Errorf("rendering JSON: %w", err)
 		}
 		return report, jsonBytes, warnings, nil
+	}
+
+	build := func() (greenci.FinalReport, []byte, []string, error) {
+		return buildOne(*target, *fromRaw)
+	}
+
+	if *compareTo != "" {
+		// One captured report describes one target, so it cannot stand in for
+		// both sides of a comparison; silently ignoring the flag would make the
+		// gate look like it compared two patches when it ran the engine twice.
+		if *fromRaw != "" {
+			return fmt.Errorf("--from-raw cannot be combined with --compare: a single captured report describes only one target")
+		}
+		return runCompare(ctx, buildOne, *target, *compareTo, *format, *outFile, *markdownFile, *noColor)
 	}
 
 	if *verifyRuns > 0 {
@@ -151,6 +171,17 @@ func run(args []string) error {
 		}
 	}
 
+	if *markdownFile != "" {
+		sum := sha256.Sum256(jsonBytes)
+		markdown := greenci.ToMarkdown(report, greenci.MarkdownOptions{
+			JSONHash:         hex.EncodeToString(sum[:]),
+			ReproduceCommand: reproduceCommand(*target),
+		})
+		if err := writeFile(*markdownFile, markdown); err != nil {
+			return err
+		}
+	}
+
 	if *format == "json" || *format == "both" {
 		fmt.Print(string(jsonBytes))
 	}
@@ -158,6 +189,7 @@ func run(args []string) error {
 	if *format == "text" || *format == "both" {
 		palette := greenci.NewPalette(!*noColor && greenci.IsTerminal(os.Stdout))
 		greenci.PrintTerminal(os.Stdout, report, palette)
+		greenci.PrintReproduceHint(os.Stdout, reproduceCommand(*target), palette)
 	}
 
 	if report.ExceedsThreshold(threshold) {
@@ -234,4 +266,93 @@ func writeFile(path string, data []byte) error {
 		return fmt.Errorf("writing %q: %w", path, err)
 	}
 	return nil
+}
+
+// buildFunc is the shared "run the whole chain for one target" closure.
+type buildFunc func(target, rawPath string) (greenci.FinalReport, []byte, []string, error)
+
+// runCompare builds both targets and prints the side-by-side verdict. Both
+// reports go through the exact same builder as a normal run, so the comparison
+// can never disagree with the individual reports.
+func runCompare(
+	_ context.Context,
+	buildOne buildFunc,
+	leftTarget, rightTarget, format, outFile, markdownFile string,
+	noColor bool,
+) error {
+	if err := validateTarget(leftTarget); err != nil {
+		return err
+	}
+	if err := validateTarget(rightTarget); err != nil {
+		return err
+	}
+	if format != "text" && format != "none" {
+		return fmt.Errorf("invalid --format %q for --compare: only text or none are supported", format)
+	}
+
+	left, _, leftWarn, err := buildOne(leftTarget, "")
+	if err != nil {
+		return fmt.Errorf("building %s: %w", leftTarget, err)
+	}
+	right, rightJSON, rightWarn, err := buildOne(rightTarget, "")
+	if err != nil {
+		return fmt.Errorf("building %s: %w", rightTarget, err)
+	}
+	for _, warning := range append(leftWarn, rightWarn...) {
+		fmt.Fprintf(os.Stderr, "greenci: warning: %s\n", warning)
+	}
+
+	comparison := greenci.Comparison{
+		Left:   left,
+		Right:  right,
+		Labels: [2]string{"Patch A (clean)", "Patch B (risky)"},
+	}
+
+	if format == "text" {
+		palette := greenci.NewPalette(!noColor && greenci.IsTerminal(os.Stdout))
+		greenci.PrintComparison(os.Stdout, comparison, palette)
+	}
+
+	if outFile != "" {
+		if err := writeComparisonJSON(outFile, comparison); err != nil {
+			return err
+		}
+	}
+
+	if markdownFile != "" {
+		sum := sha256.Sum256(rightJSON)
+		markdown := greenci.ToMarkdown(right, greenci.MarkdownOptions{
+			JSONHash:         hex.EncodeToString(sum[:]),
+			ReproduceCommand: reproduceCommand(rightTarget),
+		})
+		if err := writeFile(markdownFile, markdown); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeComparisonJSON persists the comparison so CI can gate on it.
+func writeComparisonJSON(path string, c greenci.Comparison) error {
+	data, err := c.ToJSON()
+	if err != nil {
+		return fmt.Errorf("rendering comparison JSON: %w", err)
+	}
+	return writeFile(path, data)
+}
+
+// reproduceCommand is the single command that proves determinism, printed in the
+// Markdown review so a reviewer never has to read the README to re-run the gate.
+//
+// The target is quoted because benchmark paths may contain spaces.
+func reproduceCommand(target string) string {
+	return fmt.Sprintf(
+		"docker run --rm --network none -v \"$PWD:/workspace\" greenci --target %s --verify-runs 5",
+		shellQuote(target),
+	)
+}
+
+// shellQuote wraps a value in single quotes, escaping any single quote inside it.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

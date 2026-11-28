@@ -16,6 +16,8 @@ make test           # go test ./...
 make demo           # terminal report on the bundled Portal/API/Batch fixture
 make sarif          # write ./report.sarif for the VS Code SARIF Viewer
 make verify         # replay 5x and prove identical SHA-256 (100% reproducible)
+make compare        # one table: Patch A (1 site) vs Patch B (3 sites)
+make markdown       # -> review.md, a GitHub review comment
 make docker-demo    # the same demo inside the container
 ```
 
@@ -37,11 +39,18 @@ go run . --from-raw testdata/raw_report_b.json --target testdata/patch_b --verif
 ```
 
 With the analyzer engine wired in, `--from-raw` is simply dropped
-(`make demo-a`, `make demo-b` do exactly this and tell you when
+(`make demo-a`, `make demo-b`, `make compare` do exactly this and tell you when
 `analyzer/main.py` is missing):
 
 ```bash
-go run . --target ./benchmarks/patch_b --engine "python3 analyzer/main.py" --rules rules.json
+go run . --target ./greenci/testdata/patch_b --engine "python3 analyzer/main.py" --rules rules.json
+
+# The headline demo: the clean patch next to the risky one
+go run . --engine "python3 analyzer/main.py" \
+  --target ./greenci/testdata/patch_a --compare ./greenci/testdata/patch_b --rules rules.json
+
+# A review comment a bot could post on the pull request
+go run . --target ./greenci/testdata/patch_b --format none --markdown review.md
 ```
 
 ## Docker
@@ -193,6 +202,8 @@ Two more details worth knowing:
 | `--format` | `text` | `text`, `json`, `both`, or `none` (artifacts only) |
 | `--out` | – | Write the JSON report to this path |
 | `--sarif` | – | Write a SARIF 2.1.0 log for the VS Code SARIF Viewer |
+| `--compare` | – | Compare `--target` (A) against this second target (B) and print a verdict table |
+| `--markdown` | – | Write a GitHub-flavoured review comment (Markdown) |
 | `--verify-runs` | `0` | Rebuild N times and compare SHA-256 hashes |
 | `--context` | `1` | Context lines around each evidence range |
 | `--fail-on` | `none` | Fail with exit 1 when the risk reaches `low`/`medium`/`high`/`critical` |
@@ -229,6 +240,81 @@ greenci: non-deterministic output detected: …  -> exit 3
 `TestVerifyRunsCallsEngineEveryIteration` in
 [`greenci/main_test.go`](greenci/main_test.go) asserts the engine is invoked N
 times (not once), so this cannot silently regress into a cached `RawReport`.
+
+### `--compare` — the A-vs-B verdict
+
+The point of the whole project in one command: a clean patch keeps a business
+rule in one place, a risky patch fans it out. `--compare` builds both reports
+through the exact same pipeline and prints one table:
+
+```
+$ make compare
+========================================================================
+ GREEN CI LIES — PATCH COMPARISON (A vs B)
+========================================================================
+ Metric                   | Patch A (clean) | Patch B (risky) | Delta
+--------------------------+-----------------+-----------------+--------
+ Risk Score               | 0/100 [LOW]     | 74/100 [HIGH]   | +74 [!]
+ Sites Needed per Change  | 1               | 3               | +2 [!]
+ Duplicated Rule Clusters | 0               | 1               | +1 [!]
+ Affected Entry Points    | 0               | 3 (fragmented)  | +3 [!]
+ Max Nesting Depth        | 1               | 1               | 0
+--------------------------+-----------------+-----------------+--------
+Verdict: prefer Patch A — changing a business rule touches 1 site
+instead of 3 (eliminates partial-update drift).
+========================================================================
+```
+
+Rows are derived from the two `FinalReport` values, so the table, the verdict and
+the JSON can never disagree. `--format json` is rejected on purpose: a comparison
+is a review artefact; use `--out` to persist `ComparisonReport` instead.
+
+Exit codes are unchanged — a comparison that finds a regression is still a
+successful run (`0`). Combine with `--fail-on` on a normal run to gate CI.
+
+### `--markdown` — the PR comment
+
+```bash
+make markdown          # -> review.md
+```
+
+Produces the same evidence a reviewer gets in the terminal, formatted for GitHub:
+risk badge, per-finding table (rule hash, sites to update, entry points), why it
+matters, the offending snippet in a fenced block, and a "Verify locally
+(100% reproducible)" footer with the SHA-256 and one `docker run` command.
+
+The badge shows the **effective** risk level, so a MEDIUM report holding one HIGH
+finding renders as `🔴 HIGH RISK` with an explicit note that it fails
+`--fail-on high` — the review can never contradict the gate.
+
+Output is deterministic (no timestamps, no absolute paths, no map iteration), so
+re-running on unchanged code posts a byte-identical comment instead of churning.
+
+### The reproduce footer
+
+The terminal report ends with an explicit reproduce command:
+
+```
+Reproduce & verify determinism:
+  docker run --rm --network none -v "$PWD:/workspace" greenci --target
+  'greenci/testdata/patch_b' --verify-runs 5
+```
+
+It is printed only by the text renderer, never embedded in the JSON, so the
+machine-readable contract stays free of host-specific paths.
+
+### SARIF paths are relative to the working directory
+
+`artifactLocation.uri` is emitted relative to the **working directory**, not to
+`--target`. With `--target greenci/testdata/patch_b` the URI is
+`greenci/testdata/patch_b/src/api.ts`, which is what VS Code resolves when the
+repository root is open.
+
+This matters because the repository root really contains an unrelated `src/`
+(Python analyzer code): a bare `src/api.ts` would silently point at the wrong
+file. URIs are deliberately kept relative rather than absolute with
+`originalUriBaseIds`, so a report generated on one machine still opens on another;
+an absolute or parent-escaping `--target` falls back to target-relative URIs.
 
 ## Engine contract (`RawReport`)
 

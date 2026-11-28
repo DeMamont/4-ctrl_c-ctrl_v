@@ -5,6 +5,8 @@
 #   make demo      - self-contained demo, no Python engine needed
 #   make sarif     - write ./report.sarif for VS Code / GitHub code scanning
 #   make verify    - prove 100% reproducibility (5 runs, identical SHA-256)
+#   make compare   - one table: Patch A (1 site) vs Patch B (3 sites)
+#   make markdown  - write review.md, a GitHub review comment
 #   make docker-demo - run the same demo inside the container
 #
 # Targets that need the analyzer engine are guarded: they print a hint instead
@@ -12,23 +14,28 @@
 
 BIN      := bin/greenci
 MODULE   := greenci
-TARGET   := $(MODULE)/testdata/patch_b
+PATCH_A  := $(MODULE)/testdata/patch_a
+PATCH_B  := $(MODULE)/testdata/patch_b
+TARGET   := $(PATCH_B)
 RULES    := rules.json
 ENGINE   := python3 analyzer/main.py
 SAMPLE   := $(MODULE)/testdata/raw_report_b.json
 OUT_JSON := report.json
 OUT_SARIF:= report.sarif
+OUT_MD   := review.md
 IMAGE    := greenci
 # SELinux hosts (Fedora/RHEL) deny container access to bind mounts unless the
 # volume is relabelled with ":z"; elsewhere the flag is a harmless no-op but is
 # left out to avoid touching the working tree's labels. Auto-detected, override
 # with `make docker-engine DOCKER_VOL_OPTS=`.
 DOCKER_VOL_OPTS ?= $(shell getenforce 2>/dev/null | grep -qi enforcing && echo ':z')
-ENGINE_DEPS := $(firstword $(wildcard requirements.txt analyzer/requirements.txt))
+# The analyzer manifest is spelled requirments.txt (sic) in this repo; accept both
+# so the handoff does not depend on the typo being fixed first.
+ENGINE_DEPS := $(firstword $(wildcard requirements.txt requirments.txt analyzer/requirements.txt analyzer/requirments.txt))
 
 .DEFAULT_GOAL := build
 
-.PHONY: all build test vet fmt verify demo demo-json sarif demo-a demo-b engine-check docker-build docker-demo docker-verify docker-engine docker-info docker-offline docker-offline-verify clean
+.PHONY: all build test vet fmt verify demo demo-json sarif demo-a demo-b compare markdown engine-check docker-build docker-demo docker-verify docker-engine docker-compare docker-markdown docker-info docker-offline docker-offline-verify clean
 
 all: build test
 
@@ -60,17 +67,35 @@ sarif: build
 	$(BIN) --from-raw $(SAMPLE) --target $(TARGET) --format none --sarif $(OUT_SARIF)
 	@echo "wrote $(OUT_SARIF)"
 
+# The analyzer needs tree-sitter-language-pack, which the image bakes in but a
+# bare host usually does not. Fail with a pointer to the container targets
+# instead of letting the CLI surface a ModuleNotFoundError traceback.
 engine-check:
 	@test -f analyzer/main.py || { \
 		echo "analyzer/main.py not found - run 'make demo' or 'make sarif' for the engine-free demo"; \
 		exit 1; }
+	@$(ENGINE) --help >/dev/null 2>&1 || { \
+		echo "the analyzer cannot start on this host (missing Python deps)."; \
+		echo "use the container instead: make docker-compare / make docker-markdown / make docker-engine"; \
+		exit 1; }
 
 # Real engine runs against the two benchmark patches (requires analyzer/).
 demo-a: build engine-check
-	$(BIN) --engine "$(ENGINE)" --target benchmarks/patch_a --rules $(RULES)
+	$(BIN) --engine "$(ENGINE)" --target $(PATCH_A) --rules $(RULES)
 
 demo-b: build engine-check
-	$(BIN) --engine "$(ENGINE)" --target benchmarks/patch_b --rules $(RULES) --sarif $(OUT_SARIF)
+	$(BIN) --engine "$(ENGINE)" --target $(PATCH_B) --rules $(RULES) --sarif $(OUT_SARIF)
+
+# The headline demo: one table that proves patch A needs 1 edit per rule change
+# while patch B needs 3.
+compare: build engine-check
+	$(BIN) --engine "$(ENGINE)" --target $(PATCH_A) --compare $(PATCH_B) --rules $(RULES)
+
+# GitHub-flavoured review comment for the risky patch.
+markdown: build engine-check
+	$(BIN) --engine "$(ENGINE)" --target $(PATCH_B) --rules $(RULES) \
+		--format none --markdown $(OUT_MD)
+	@echo "wrote $(OUT_MD)"
 
 docker-build:
 	docker build -t $(IMAGE) .
@@ -88,7 +113,22 @@ docker-verify:
 docker-engine:
 	docker run --rm --user "$(shell id -u):$(shell id -g)" \
 		-v "$(PWD):/workspace$(DOCKER_VOL_OPTS)" $(IMAGE) \
-		--target benchmarks/patch_b --rules rules.json --engine "python3 analyzer/main.py"
+		--target $(PATCH_B) --rules rules.json --engine "python3 analyzer/main.py"
+
+# Container variants of the two presentation targets: these always work because
+# the image carries the analyzer, its grammars and the rules file.
+docker-compare: docker-build
+	docker run --rm --network none --user "$(shell id -u):$(shell id -g)" \
+		-v "$(PWD):/workspace$(DOCKER_VOL_OPTS)" $(IMAGE) \
+		--target $(PATCH_A) --compare $(PATCH_B) --rules rules.json \
+		--engine "python3 analyzer/main.py"
+
+docker-markdown: docker-build
+	docker run --rm --network none --user "$(shell id -u):$(shell id -g)" \
+		-v "$(PWD):/workspace$(DOCKER_VOL_OPTS)" $(IMAGE) \
+		--target $(PATCH_B) --rules rules.json --format none --markdown $(OUT_MD) \
+		--engine "python3 analyzer/main.py"
+	@echo "wrote $(OUT_MD)"
 
 # Info for the handoff: what the image will bake in on the next build.
 docker-info:
@@ -107,4 +147,4 @@ docker-offline-verify:
 		--target /app/testdata/patch_b --format json --verify-runs 5
 
 clean:
-	rm -rf bin $(OUT_JSON) $(OUT_SARIF)
+	rm -rf bin $(OUT_JSON) $(OUT_SARIF) $(OUT_MD)

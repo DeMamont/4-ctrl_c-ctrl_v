@@ -94,9 +94,21 @@ type sarifRegion struct {
 // ToSARIF converts the final report into a SARIF 2.1.0 log, usable with the
 // VS Code SARIF Viewer extension.
 //
-// SARIF requires artifact URIs to be relative and slash-separated, and regions
-// to start at line 1 or later; both are enforced here so the log always loads.
+// Artifact URIs are emitted relative to the directory greenci was started in,
+// not relative to --target. That prefix is what makes a click in VS Code resolve
+// to a real file when the repository root is open: evidence for
+// `--target greenci/testdata/patch_b` is reported as
+// `greenci/testdata/patch_b/src/api.ts` rather than a bare `src/api.ts`, which
+// would resolve against the wrong directory (and may even hit an unrelated
+// `src/` that happens to exist at the root).
+//
+// Paths stay relative on purpose: an absolute base would make the SARIF file
+// machine-specific and break reproducibility across checkouts.
+//
+// SARIF also requires regions to start at line 1 or later, which is enforced
+// here so the log always loads.
 func ToSARIF(report FinalReport) ([]byte, error) {
+	base := sarifBaseDir(report)
 	ruleIndex := make(map[string]int)
 	rules := make([]sarifRule, 0, len(report.Findings))
 	results := make([]sarifResult, 0, len(report.Findings))
@@ -127,10 +139,10 @@ func ToSARIF(report FinalReport) ([]byte, error) {
 			Locations: []sarifLocation{
 				{
 					Message:          &sarifMessage{Text: f.Message},
-					PhysicalLocation: toSARIFPhysicalLocation(f.Evidence),
+					PhysicalLocation: toSARIFPhysicalLocation(f.Evidence, base),
 				},
 			},
-			RelatedLocations: relatedLocations(f.RelatedLocations),
+			RelatedLocations: relatedLocations(f.RelatedLocations, base),
 			Properties: map[string]any{
 				"weight":          f.Weight,
 				"ruleDefinitions": f.RuleDefinitions,
@@ -199,7 +211,7 @@ func engineInvocation(report FinalReport) []sarifInvocation {
 	return []sarifInvocation{{ExecutionSuccessful: true, Properties: props}}
 }
 
-func relatedLocations(snippets []EvidenceSnippet) []sarifLocation {
+func relatedLocations(snippets []EvidenceSnippet, base string) []sarifLocation {
 	if len(snippets) == 0 {
 		return nil
 	}
@@ -208,19 +220,51 @@ func relatedLocations(snippets []EvidenceSnippet) []sarifLocation {
 		out = append(out, sarifLocation{
 			ID:               i + 1,
 			Message:          &sarifMessage{Text: "Another definition of the same rule"},
-			PhysicalLocation: toSARIFPhysicalLocation(s),
+			PhysicalLocation: toSARIFPhysicalLocation(s, base),
 		})
 	}
 	return out
 }
 
-func toSARIFPhysicalLocation(s EvidenceSnippet) sarifPhysicalLocation {
+func toSARIFPhysicalLocation(s EvidenceSnippet, base string) sarifPhysicalLocation {
 	start := max(1, s.StartLine)
 	end := max(start, s.EndLine)
 	return sarifPhysicalLocation{
-		ArtifactLocation: sarifArtifact{URI: sarifURI(s.File)},
+		ArtifactLocation: sarifArtifact{URI: sarifURI(joinURIPath(base, s.File))},
 		Region:           sarifRegion{StartLine: start, EndLine: end},
 	}
+}
+
+// joinURIPath prefixes a target-relative evidence path with the target's own
+// path so the URI resolves from the directory greenci ran in.
+func joinURIPath(base, file string) string {
+	file = filepath.ToSlash(strings.ReplaceAll(file, "\\", "/"))
+	if base == "" || base == "." {
+		return file
+	}
+	if path.IsAbs(file) {
+		// An absolute location is already unambiguous; leave it alone.
+		return file
+	}
+	return path.Join(base, file)
+}
+
+// sarifBaseDir normalises the report target into a repository-relative prefix.
+// An absolute target or a target outside the working directory yields "" so the
+// SARIF keeps plain relative URIs instead of leaking a machine-specific path.
+func sarifBaseDir(report FinalReport) string {
+	target := strings.TrimSpace(report.TargetPath)
+	if target == "" {
+		return ""
+	}
+	clean := path.Clean(filepath.ToSlash(strings.ReplaceAll(target, "\\", "/")))
+	if path.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, "../") {
+		return ""
+	}
+	if clean == "." {
+		return ""
+	}
+	return clean
 }
 
 // sarifURI normalises a report path to a relative, forward-slash URI. Engine
