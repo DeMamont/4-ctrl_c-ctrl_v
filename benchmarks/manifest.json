@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "description": "Patch A vs Patch B pairs. Both variants pass the same unit tests (green CI); only the architecture differs. Expected levels are what the analyzer must report with the repository rules.json.",
+  "cases": [
+    {
+      "id": "01-order-dispatch",
+      "title": "Order dispatch eligibility (the canDispatch reference example)",
+      "risk": "Business rule `ready && !hold` copied into portal, api and batch.",
+      "expect": { "patch_a": "LOW", "patch_b": "HIGH" }
+    },
+    {
+      "id": "02-shipping-label",
+      "title": "Shipping label eligibility",
+      "risk": "Weight limit 30 kg and the PO-box rule repeated in labels, quotes and pickups, with hardcoded price and carrier.",
+      "expect": { "patch_a": "LOW", "patch_b": "HIGH" }
+    },
+    {
+      "id": "03-checkout-discount",
+      "title": "VIP / large-order discount",
+      "risk": "Threshold 100 and factor 0.9 hardcoded in cart and invoice; the discount rule exists twice.",
+      "expect": { "patch_a": "LOW", "patch_b": "HIGH" }
+    },
+    {
+      "id": "04-document-access",
+      "title": "Document access control",
+      "risk": "Role check with string literals duplicated in edit, delete and publish handlers.",
+      "expect": { "patch_a": "LOW", "patch_b": "HIGH" }
+    },
+    {
+      "id": "05-signup-validation",
+      "title": "Signup form validation",
+      "risk": "Five-level if/else pyramid with inline messages and a magic password length.",
+      "expect": { "patch_a": "LOW", "patch_b": "HIGH" }
+    },
+    {
+      "id": "06-premium-entitlement",
+      "title": "Premium entitlement",
+      "risk": "Entitlement rule copied into two places only: MEDIUM today, HIGH after the next copy.",
+      "expect": { "patch_a": "LOW", "patch_b": "MEDIUM" }
+    }
+  ]
+}
