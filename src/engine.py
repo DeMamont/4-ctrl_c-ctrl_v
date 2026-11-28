@@ -15,8 +15,6 @@ from src.models import (
 )
 from src.parser import UIRNode, UniversalParser
 
-# Default configuration for rule thresholds, weights, and risk levels.
-# Keeping all tuning parameters in one dictionary allows deterministic config hashing.
 DEFAULT_RULES_CONFIG: Dict[str, Any] = {
     "version": "1.0.0",
     "min_tokens_for_duplicate": 5,      # Ignore trivial 1-liners like `x => x.id`
@@ -24,7 +22,7 @@ DEFAULT_RULES_CONFIG: Dict[str, Any] = {
     "max_allowed_depth": 3,             # Max nesting depth of if/loop blocks
     "safe_literals": {"0", "1", "-1", "true", "false", "null", "none", '""', "''"},
     "weights": {
-        "DUPLICATE_BUSINESS_RULE": 20,  # Base penalty for duplicated logic
+        "DUPLICATE_BUSINESS_RULE": 30,  # Base penalty for duplicated logic
         "HIGH_COMPLEXITY": 15,          # Penalty per excess branch
         "MAGIC_LITERAL": 8,             # Penalty per hardcoded value in a condition
     },
@@ -55,12 +53,23 @@ class RuleEngine:
             found.extend(self._collect_nodes_by_kind(child, target_kinds))
         return found
 
+    def _collect_top_level_logic_ops(self, node: UIRNode) -> List[UIRNode]:
+        """
+        Collects top-level LOGIC_OP subtrees inside a function without recursing
+        into nested LOGIC_OPs (prevents double-counting `!o.hold` inside `o.ready && !o.hold`).
+        """
+        found: List[UIRNode] = []
+        if node.kind == "LOGIC_OP":
+            return [node]
+        for child in node.children:
+            # Stop at nested function boundaries; they are analyzed independently
+            if child.kind == "FUNC":
+                continue
+            found.extend(self._collect_top_level_logic_ops(child))
+        return found
+
     def _measure_complexity(self, node: UIRNode, current_depth: int = 0) -> tuple[int, int]:
-        """
-        Calculates two structural complexity metrics for a given subtree:
-        1. Total count of decision points (BRANCH, LOOP, LOGIC_OP).
-        2. Maximum nesting depth of control-flow blocks (BRANCH, LOOP).
-        """
+        """Returns (decision_points_count, max_nesting_depth) for a subtree."""
         branches = 0
         max_depth = current_depth
 
@@ -79,7 +88,6 @@ class RuleEngine:
 
     def _compute_rules_hash(self) -> str:
         """Generates a deterministic SHA-256 fingerprint of the active rules configuration."""
-        # Convert sets (like safe_literals) to sorted lists so JSON serialization is deterministic
         def _normalize_for_json(obj: Any) -> Any:
             if isinstance(obj, set):
                 return sorted(obj)
@@ -95,13 +103,13 @@ class RuleEngine:
     ) -> AnalysisReport:
         """
         Core analysis pipeline operating purely on in-memory (filename, raw_bytes) pairs.
-        Guarantees deterministic output regardless of input file ordering.
+        Guarantees deterministic output regardless of OS path separators or input ordering.
         """
         parsed_files: List[tuple[str, str, UIRNode]] = []
 
-        # Step 1: Normalize paths to POSIX format and sort inputs for strict reproducibility
+        # Step 1: Normalize Windows/POSIX slashes explicitly so Linux/Docker matches Windows
         normalized_sources = sorted(
-            ((Path(fname).as_posix(), raw) for fname, raw in sources),
+            ((Path(fname.replace("\\", "/")).as_posix(), raw) for fname, raw in sources),
             key=lambda item: item[0],
         )
 
@@ -115,11 +123,12 @@ class RuleEngine:
                 parsed_files.append((file_path, lang, uir_root))
 
         findings: List[RawFinding] = []
-        # Maps canonical_hash -> list of (file_path, UIRNode, canonical_sexpr)
-        duplicate_clusters: Dict[str, List[tuple[str, UIRNode, str]]] = defaultdict(list)
+        # Maps canonical_hash -> list of (file_path, UIRNode, canonical_sexpr, entry_point)
+        duplicate_clusters: Dict[str, List[tuple[str, UIRNode, str, str]]] = defaultdict(list)
 
         total_functions = 0
         max_complexity_seen = 0
+        max_depth_seen = 0
         magic_literals_count = 0
 
         # Step 3: Run per-file structural detectors
@@ -128,15 +137,24 @@ class RuleEngine:
             total_functions += len(funcs)
 
             for fn in funcs:
-                sexpr = fn.to_canonical_sexpr()
+                entry_point = fn.symbol_name or Path(file_path).stem
 
-                # Detector A (Collection): Register non-trivial functions for cross-file duplicate clustering
-                if len(sexpr.split()) >= self.config["min_tokens_for_duplicate"]:
-                    duplicate_clusters[fn.canonical_hash()].append((file_path, fn, sexpr))
+                # Detector A (Collection): Prefer expression-level LOGIC_OP hashing so
+                # `function f(o) { return o.ready && !o.hold; }` matches `items.filter(x => x.ready && !x.hold)`.
+                logic_ops = self._collect_top_level_logic_ops(fn)
+                candidates = logic_ops if logic_ops else [fn]
+
+                for cand in candidates:
+                    sexpr = cand.to_canonical_sexpr()
+                    if len(sexpr.split()) >= self.config["min_tokens_for_duplicate"]:
+                        duplicate_clusters[cand.canonical_hash()].append(
+                            (file_path, cand, sexpr, entry_point)
+                        )
 
                 # Detector B: High logical complexity / deep nesting
                 branches, depth = self._measure_complexity(fn)
                 max_complexity_seen = max(max_complexity_seen, branches)
+                max_depth_seen = max(max_depth_seen, depth)
 
                 if (
                     branches > self.config["max_allowed_branches"]
@@ -152,7 +170,7 @@ class RuleEngine:
                             severity=Severity.WARNING if excess == 1 else Severity.HIGH,
                             score_impact=impact,
                             rule_definitions=1,
-                            entry_points=[fn.symbol_name] if fn.symbol_name else [],
+                            entry_points=[entry_point],
                             message=(
                                 "Too many nested branches or logical conditions in a single block, "
                                 "increasing regression risk during maintenance."
@@ -163,7 +181,7 @@ class RuleEngine:
                                     start_line=fn.start_line,
                                     end_line=fn.end_line,
                                     snippet=fn.raw_snippet,
-                                    symbol_name=fn.symbol_name,
+                                    symbol_name=entry_point,
                                 )
                             ],
                         )
@@ -178,7 +196,6 @@ class RuleEngine:
                     if lit.value.lower() in self.config["safe_literals"]:
                         continue
 
-                    # Deduplicate findings if the same literal is visited via nested BRANCH + COMP_OP
                     loc_key = (file_path, lit.start_line, lit.value)
                     if loc_key in seen_magic_lines:
                         continue
@@ -204,7 +221,7 @@ class RuleEngine:
                         )
                     )
 
-        # Step 4: Evaluate duplicate clusters (Detector A - Resolution)
+        # Step 4: Evaluate duplicate clusters
         dup_cluster_count = 0
         for rule_hash, items in duplicate_clusters.items():
             if len(items) < 2:
@@ -223,11 +240,11 @@ class RuleEngine:
                     start_line=node.start_line,
                     end_line=node.end_line,
                     snippet=node.raw_snippet,
-                    symbol_name=node.symbol_name,
+                    symbol_name=ep,
                 )
-                for fpath, node, _ in items
+                for fpath, node, _, ep in items
             ]
-            entry_points = sorted({node.symbol_name for _, node, _ in items if node.symbol_name})
+            entry_points = sorted({ep for _, _, _, ep in items if ep})
 
             findings.append(
                 RawFinding(
@@ -271,6 +288,7 @@ class RuleEngine:
                 "total_functions": total_functions,
                 "duplicate_clusters": dup_cluster_count,
                 "max_complexity": max_complexity_seen,
+                "max_nesting_depth": max_depth_seen,
                 "magic_literals": magic_literals_count,
             },
             findings=findings,
@@ -283,7 +301,6 @@ class RuleEngine:
             ),
         )
 
-        # Step 6: Sort findings, evidence, and languages for byte-for-byte reproducibility
         return report.finalize()
 
     def analyze_paths(self, target_path: str) -> AnalysisReport:
