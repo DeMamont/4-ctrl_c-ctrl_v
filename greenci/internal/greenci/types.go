@@ -1,16 +1,55 @@
 package greenci
 
+import (
+	"encoding/json"
+	"strings"
+)
+
 // SchemaVersion is the version of the final report schema produced by greenci.
 const SchemaVersion = "1.0.0"
 
 // RawReport is the contract with the analyzer engine (Participants 1 & 2):
 // the engine emits it, greenci consumes it.
+//
+// Unknown fields are ignored rather than rejected, so the engine can carry extra
+// provenance without breaking the CLI. Report-level metadata is preserved and
+// echoed into the final report so a finding can always be traced back to the
+// engine version and rules hash that produced it.
 type RawReport struct {
 	TargetPath string       `json:"target_path"`
 	RiskScore  int          `json:"risk_score"` // 0..100
-	RiskLevel  string       `json:"risk_level"` // LOW | MEDIUM | HIGH
+	RiskLevel  string       `json:"risk_level"` // LOW | MEDIUM | HIGH | CRITICAL
 	Metrics    Metrics      `json:"metrics"`
 	Findings   []RawFinding `json:"findings"`
+	Metadata   *Metadata    `json:"metadata,omitempty"`
+}
+
+// UnmarshalJSON accepts both `target_path` and the shorter `target` key, because
+// engines emit either one and a silently dropped target is hard to notice.
+func (r *RawReport) UnmarshalJSON(data []byte) error {
+	type alias RawReport
+	var probe struct {
+		alias
+		Target string `json:"target"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return err
+	}
+	*r = RawReport(probe.alias)
+	if strings.TrimSpace(r.TargetPath) == "" {
+		r.TargetPath = strings.TrimSpace(probe.Target)
+	}
+	return nil
+}
+
+// Metadata is optional engine provenance. Every field is optional so a minimal
+// report stays valid.
+type Metadata struct {
+	ToolVersion        string   `json:"tool_version,omitempty"`
+	RulesVersion       string   `json:"rules_version,omitempty"`
+	RulesHash          string   `json:"rules_hash,omitempty"`
+	AnalyzedFilesCount int      `json:"analyzed_files_count,omitempty"`
+	LanguagesDetected  []string `json:"languages_detected,omitempty"`
 }
 
 type Metrics struct {
@@ -56,6 +95,10 @@ type FinalReport struct {
 	Summary       string         `json:"summary"`
 	Metrics       Metrics        `json:"metrics"`
 	Findings      []FinalFinding `json:"findings"`
+	// Engine carries the analyzer provenance (tool/rules versions, rules hash,
+	// languages). It is omitted when the engine does not report it, so a minimal
+	// engine report still yields a clean final report.
+	Engine *Metadata `json:"engine,omitempty"`
 }
 
 type FinalFinding struct {

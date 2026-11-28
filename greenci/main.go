@@ -161,8 +161,15 @@ func run(args []string) error {
 	}
 
 	if report.ExceedsThreshold(threshold) {
+		// Report the level that actually tripped the gate: a MEDIUM report can
+		// fail --fail-on high because one finding is HIGH, and naming only the
+		// report-wide level reads like a contradiction.
+		if severity := report.EscalatingSeverity(); severity != "" {
+			return fmt.Errorf("%w: finding severity %s meets --fail-on %s (report risk %s)",
+				errRiskThreshold, severity, threshold, report.RiskLevel)
+		}
 		return fmt.Errorf("%w: risk %s meets --fail-on %s",
-			errRiskThreshold, report.RiskLevel, threshold)
+			errRiskThreshold, report.EffectiveRiskLevel(), threshold)
 	}
 	return nil
 }

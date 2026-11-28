@@ -294,3 +294,33 @@ func TestRunRejectsUnknownFailOn(t *testing.T) {
 		t.Errorf("exit code = %d, want %d", got, exitFailure)
 	}
 }
+
+// TestFailOnNamesEscalatingFinding covers a report whose risk_level is lower
+// than one of its findings: the message must say which finding tripped the gate
+// instead of the self-contradictory "risk MEDIUM meets --fail-on high".
+func TestFailOnNamesEscalatingFinding(t *testing.T) {
+	base := []string{
+		"--from-raw", filepath.Join("testdata", "raw_report_engine.json"),
+		"--target", filepath.Join("testdata", "patch_b"),
+		"--format", "none",
+	}
+
+	if err := run(base); err != nil {
+		t.Fatalf("MEDIUM report must pass without --fail-on, got: %v", err)
+	}
+
+	err := run(append(append([]string{}, base...), "--fail-on", "high"))
+	if !errors.Is(err, errRiskThreshold) {
+		t.Fatalf("expected errRiskThreshold, got: %v", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "finding severity HIGH") {
+		t.Errorf("message must name the escalating severity, got: %s", msg)
+	}
+	if !strings.Contains(msg, "report risk MEDIUM") {
+		t.Errorf("message must keep the report-wide level, got: %s", msg)
+	}
+	if got := exitCode(err); got != exitRiskThreshold {
+		t.Errorf("exit code = %d, want %d", got, exitRiskThreshold)
+	}
+}

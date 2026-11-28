@@ -21,8 +21,16 @@ type sarifLog struct {
 }
 
 type sarifRun struct {
-	Tool    sarifTool     `json:"tool"`
-	Results []sarifResult `json:"results"`
+	Tool        sarifTool         `json:"tool"`
+	Invocations []sarifInvocation `json:"invocations,omitempty"`
+	Results     []sarifResult     `json:"results"`
+}
+
+// sarifInvocation records which analyzer produced the data, so a SARIF file
+// reviewed in VS Code can be traced to the engine and rules hash that built it.
+type sarifInvocation struct {
+	ExecutionSuccessful bool           `json:"executionSuccessful"`
+	Properties          map[string]any `json:"properties,omitempty"`
 }
 
 type sarifTool struct {
@@ -146,7 +154,8 @@ func ToSARIF(report FinalReport) ([]byte, error) {
 						Rules:   rules,
 					},
 				},
-				Results: results,
+				Results:     results,
+				Invocations: engineInvocation(report),
 			},
 		},
 	}
@@ -159,6 +168,35 @@ func ToSARIF(report FinalReport) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// engineInvocation turns optional engine metadata into a SARIF invocation. It
+// returns nil when the engine reported no provenance, keeping the log clean.
+func engineInvocation(report FinalReport) []sarifInvocation {
+	if report.Engine == nil {
+		return nil
+	}
+	props := map[string]any{}
+	m := report.Engine
+	if m.ToolVersion != "" {
+		props["engineVersion"] = m.ToolVersion
+	}
+	if m.RulesVersion != "" {
+		props["rulesVersion"] = m.RulesVersion
+	}
+	if m.RulesHash != "" {
+		props["rulesHash"] = m.RulesHash
+	}
+	if m.AnalyzedFilesCount > 0 {
+		props["analyzedFilesCount"] = m.AnalyzedFilesCount
+	}
+	if len(m.LanguagesDetected) > 0 {
+		props["languagesDetected"] = m.LanguagesDetected
+	}
+	if len(props) == 0 {
+		return nil
+	}
+	return []sarifInvocation{{ExecutionSuccessful: true, Properties: props}}
 }
 
 func relatedLocations(snippets []EvidenceSnippet) []sarifLocation {

@@ -219,6 +219,7 @@ report can express **change amplification**.
 
 ```json
 {
+  "target": "testdata/patch_b",
   "risk_score": 84,
   "risk_level": "HIGH",
   "metrics": { "duplication_count": 3, "max_nesting_depth": 2, "magic_numbers": 0,
@@ -240,13 +241,32 @@ report can express **change amplification**.
         { "file": "src/batch.ts", "start_line": 2, "end_line": 2 }
       ]
     }
-  ]
+  ],
+  "metadata": {
+    "tool_version": "0.1.0", "rules_version": "1.0.0",
+    "rules_hash": "dab990149f3862fd", "analyzed_files_count": 3,
+    "languages_detected": ["typescript"]
+  }
 }
 ```
 
 `rule_definitions` is the "Sites needed to update this rule" number and
 `entry_points` drives the affected-surface list in both the terminal report and
 SARIF properties. Paths are relative to `--target`.
+
+### Accepted aliases and ignored fields
+
+The real engine output was validated against this CLI and runs unchanged:
+
+| Engine emits | Our behaviour |
+| --- | --- |
+| `target` **or** `target_path` | both accepted; `--target` wins for display so an absolute Windows path never leaks into the report |
+| `metadata` (`tool_version`, `rules_version`, `rules_hash`, `analyzed_files_count`, `languages_detected`) | preserved and echoed as `engine` in the JSON report and as SARIF `runs[0].invocations[0].properties` |
+| `summary`, `passed_gate` | ignored — we compute our own summary and gate so the wording stays consistent |
+| `location.snippet`, `location.symbol_name` | ignored — snippets are re-read from disk so they always match the checked-out code |
+
+`metadata` is optional: leave it out and the `engine` key simply disappears from
+the output.
 
 ### For the engine side (Participants 1–2)
 
@@ -257,9 +277,16 @@ it as the reference shape. The bridge is tolerant, not brittle:
 - **Required per finding:** `rule_id`, `severity`, `location.file`.
 - **Required top level:** `risk_score` (0–100) and `risk_level`.
 - **Recommended:** `rule_hash` (groups occurrences of one business rule),
-  `business_rule`, `rule_definitions`, `entry_points`, `related_locations`.
+  `business_rule`, `rule_definitions`, `entry_points`, `related_locations`,
+  `metadata`.
 - **Missing fields never abort the run:** the finding is reported with a warning
   on stderr, so a half-finished engine still produces a usable report.
+- **Keep `risk_level` consistent with your findings.** `--fail-on` compares the
+  threshold against the worse of `risk_level` and the most severe finding, so a
+  `MEDIUM` report containing a `HIGH` finding still trips `--fail-on high` (and
+  the message names that finding). If the aggregate level flips to `MEDIUM`
+  while individual findings stay `HIGH`, say so explicitly rather than lowering
+  the severity.
 - Ordered determinism is ours: findings are sorted and normalised regardless of
   the order the engine emitted them, so `--verify-runs` stays stable.
 - Paths must stay inside `--target`; anything escaping it is rejected.

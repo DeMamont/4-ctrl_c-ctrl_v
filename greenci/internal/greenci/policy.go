@@ -72,3 +72,35 @@ func effectiveRiskRank(r FinalReport) int {
 	}
 	return rank
 }
+
+// EffectiveRiskLevel names the level the threshold was actually compared
+// against. A MEDIUM report holding one HIGH finding gates as HIGH.
+func (r FinalReport) EffectiveRiskLevel() string {
+	return rankToLevel(effectiveRiskRank(r))
+}
+
+// EscalatingSeverity reports the most severe finding severity, but only when it
+// is strictly worse than the report-wide risk_level. It returns "" otherwise, so
+// callers can tell "the report itself is HIGH" from "one finding is HIGH".
+func (r FinalReport) EscalatingSeverity() string {
+	reportRank := riskRanks[strings.ToUpper(strings.TrimSpace(r.RiskLevel))]
+	rank := reportRank
+	level := ""
+	for _, f := range r.Findings {
+		severity := strings.ToUpper(strings.TrimSpace(f.Severity))
+		if severityRank := riskRanks[severity]; severityRank > rank {
+			rank = severityRank
+			level = severity
+		}
+	}
+	return level
+}
+
+func rankToLevel(rank int) string {
+	for name, nameRank := range riskRanks {
+		if nameRank == rank {
+			return name
+		}
+	}
+	return "UNKNOWN"
+}

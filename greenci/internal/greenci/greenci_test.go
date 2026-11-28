@@ -1,6 +1,7 @@
 package greenci
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -451,5 +452,102 @@ func TestExceedsThreshold(t *testing.T) {
 				t.Errorf("ExceedsThreshold = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestEngineReportContractCompatibility pins the real report shape emitted by
+// the analyzer engine (Participants 1 & 2): a `target` key instead of
+// `target_path`, extra top-level fields we ignore, and optional metadata.
+func TestEngineReportContractCompatibility(t *testing.T) {
+	raw, err := LoadRawFile("../../testdata/raw_report_engine.json")
+	if err != nil {
+		t.Fatalf("LoadRawFile: %v", err)
+	}
+
+	if raw.TargetPath != "testdata/patch_b" {
+		t.Errorf("target_path alias not honoured, got %q", raw.TargetPath)
+	}
+	if raw.RiskLevel != "MEDIUM" || raw.RiskScore != 49 {
+		t.Errorf("risk = %s/%d, want MEDIUM/49", raw.RiskLevel, raw.RiskScore)
+	}
+	if raw.Metadata == nil {
+		t.Fatal("metadata dropped")
+	}
+	if raw.Metadata.RulesHash != "dab990149f3862fd" {
+		t.Errorf("rules_hash = %q", raw.Metadata.RulesHash)
+	}
+	if len(raw.Metadata.LanguagesDetected) != 1 || raw.Metadata.LanguagesDetected[0] != "typescript" {
+		t.Errorf("languages_detected = %v", raw.Metadata.LanguagesDetected)
+	}
+	if len(raw.Findings) != 1 {
+		t.Fatalf("findings = %d, want 1", len(raw.Findings))
+	}
+	if got := raw.Findings[0].RuleDefinitions; got != 3 {
+		t.Errorf("rule_definitions = %d, want 3", got)
+	}
+}
+
+// TestBuildCarriesEngineProvenance keeps the engine metadata attached to the
+// final report, so a finding can be traced to the rules hash that produced it.
+func TestBuildCarriesEngineProvenance(t *testing.T) {
+	raw, err := LoadRawFile("../../testdata/raw_report_engine.json")
+	if err != nil {
+		t.Fatalf("LoadRawFile: %v", err)
+	}
+	reader, err := NewSnippetReader("../../testdata/patch_b")
+	if err != nil {
+		t.Fatalf("NewSnippetReader: %v", err)
+	}
+
+	report, _ := Build(reader, raw, BuildOptions{DisplayTarget: "patch_b", ContextLines: 1})
+	if report.Engine == nil || report.Engine.RulesHash != "dab990149f3862fd" {
+		t.Fatalf("engine provenance lost: %+v", report.Engine)
+	}
+
+	data, err := ToJSON(report)
+	if err != nil {
+		t.Fatalf("ToJSON: %v", err)
+	}
+	if !bytes.Contains(data, []byte(`"rules_hash": "dab990149f3862fd"`)) {
+		t.Errorf("rules_hash missing from JSON output:\n%s", data)
+	}
+}
+
+// TestBuildWithoutMetadataOmitsEngine keeps the field out of the output when the
+// engine reports no provenance, so the report does not grow a `null` engine.
+func TestBuildWithoutMetadataOmitsEngine(t *testing.T) {
+	raw, err := LoadRawFile("../../testdata/raw_report_b.json")
+	if err != nil {
+		t.Fatalf("LoadRawFile: %v", err)
+	}
+	reader, err := NewSnippetReader("../../testdata/patch_b")
+	if err != nil {
+		t.Fatalf("NewSnippetReader: %v", err)
+	}
+
+	report, _ := Build(reader, raw, BuildOptions{DisplayTarget: "patch_b", ContextLines: 1})
+	data, err := ToJSON(report)
+	if err != nil {
+		t.Fatalf("ToJSON: %v", err)
+	}
+	if bytes.Contains(data, []byte(`"engine"`)) {
+		t.Errorf("unexpected engine field in output:\n%s", data)
+	}
+}
+
+// TestEscalatingSeverity explains a --fail-on trip caused by one finding rather
+// than the report-wide level.
+func TestEscalatingSeverity(t *testing.T) {
+	escalated := FinalReport{RiskLevel: "MEDIUM", Findings: []FinalFinding{{Severity: "HIGH"}}}
+	if got := escalated.EscalatingSeverity(); got != "HIGH" {
+		t.Errorf("EscalatingSeverity = %q, want HIGH", got)
+	}
+	if got := escalated.EffectiveRiskLevel(); got != "HIGH" {
+		t.Errorf("EffectiveRiskLevel = %q, want HIGH", got)
+	}
+
+	aligned := FinalReport{RiskLevel: "HIGH", Findings: []FinalFinding{{Severity: "HIGH"}}}
+	if got := aligned.EscalatingSeverity(); got != "" {
+		t.Errorf("EscalatingSeverity = %q, want empty when the report itself is HIGH", got)
 	}
 }

@@ -67,6 +67,7 @@ func Build(reader *SnippetReader, raw RawReport, opts BuildOptions) (FinalReport
 		),
 		Metrics:  raw.Metrics,
 		Findings: findings,
+		Engine:   raw.Metadata,
 	}
 
 	NormalizeReport(&report)
@@ -82,6 +83,9 @@ func NormalizeReport(r *FinalReport) {
 		r.Findings = make([]FinalFinding, 0)
 	}
 
+	if r.Engine != nil {
+		r.Engine.LanguagesDetected = sortedUnique(r.Engine.LanguagesDetected)
+	}
 	for i := range r.Findings {
 		f := &r.Findings[i]
 		if f.RelatedLocations == nil {
