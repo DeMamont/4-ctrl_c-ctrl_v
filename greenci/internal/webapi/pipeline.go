@@ -68,7 +68,7 @@ func (s *Server) analyze(ctx context.Context, rawTarget string, customRules []by
 	}
 
 	report, warnings := greenci.Build(reader, raw, greenci.BuildOptions{
-		DisplayTarget: rel,
+		DisplayTarget: s.displayTarget(rel),
 		ContextLines:  contextLines,
 	})
 	data, hash, err := reportBytes(report)
@@ -86,6 +86,21 @@ func (s *Server) analyze(ctx context.Context, rawTarget string, customRules []by
 		Source:   provenance.Source,
 		Rel:      rel,
 	}, nil
+}
+
+// displayTarget is the path echoed into the report. An attached patch is
+// addressed by its directory but read as its files, so the report and its
+// evidence say `api.ts` instead of the storage path the user never chose.
+func (s *Server) displayTarget(rel string) string {
+	if attached, ok := s.findUpload(rel); ok {
+		return attached.DisplayPath()
+	}
+	// One file inside an attached directory is one side of a comparison: name
+	// that file, not the directory it happens to be stored in.
+	if name, ok := s.fileInUpload(rel); ok {
+		return name
+	}
+	return rel
 }
 
 // loadRaw prefers the real analyzer and falls back to a captured report when

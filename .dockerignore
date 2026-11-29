@@ -6,5 +6,16 @@ report.sarif
 README.md
 Makefile
 Dockerfile
-**/__pycache__
+
+# The dashboard image stage installs its own dependencies and builds its own
+# bundle; copying the host's would override the lockfile install and can smuggle
+# in binaries for the wrong architecture.
+web/node_modules
+web/dist
 **/node_modules
+
+# Uploaded patches are runtime state, never build input.
+.greenci
+
+# Python build artifacts are never build input either.
+**/__pycache__

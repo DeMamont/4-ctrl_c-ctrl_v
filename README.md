@@ -17,7 +17,9 @@ make demo           # terminal report on the bundled Portal/API/Batch fixture
 make sarif          # write ./report.sarif for the VS Code SARIF Viewer
 make verify         # replay 5x and prove identical SHA-256 (100% reproducible)
 make docker-demo    # the same demo inside the container
-make web            # local dashboard -> http://localhost:8080
+make web            # build the React UI, then local dashboard -> http://localhost:8080
+make web-dev        # Vite dev server with hot reload -> http://localhost:5173
+make engine-deps    # install the analyzer into .venv (done by `make web` for you)
 make bench-test     # green CI: benchmark patches A and B pass the same tests
 make bench          # benchmark gate: expected risk levels + 5x identical SHA-256
 make docker-bench   # the same gate inside the image, no network
@@ -258,21 +260,122 @@ computes risk, never sorts findings and never renders Markdown or SARIF itself,
 so what a judge sees on screen is byte-for-byte what the CLI prints.
 
 ```bash
-make web                          # bins the UI, analyzes the repo it sits in
+make web                          # build the UI bundle, then serve it on :8080
 make web WEB_ADDR=127.0.0.1:9000  # somewhere else
+make web-dev                      # hot reload on :5173, proxying /api to :8080
 make docker-web                   # same thing from the image
 ```
 
-Nothing in the frontend is built, bundled or downloaded: it is vanilla ES
-modules and one local CSS file. No Node, no CDN, no telemetry, no outbound
-request — open devtools and the network tab shows only requests to the server
-you just started.
+The frontend is a React 19 single-page app built by Vite into `web/dist`, which
+the Go server serves as static files. There is no CDN, no telemetry and no
+outbound request at runtime — open devtools and the network tab shows only
+requests to the server you just started. `make web` runs the build for you; the
+toolchain requirements are Node 20+ (build time only — the runtime image ships
+the pre-built bundle, so the container needs no Node) and Python 3 for the
+analyzer.
 
-### Four tabs, one pipeline
+`make web` also installs the analyzer into `.venv` on its first run, because
+attaching your own file is the one dashboard action that genuinely needs it.
+That is a one-off: `.venv/.engine-deps` records the install and every later run
+skips it. On a host without Python the dashboard still starts in fixture mode —
+it replays the captured reports and says so in the top-right pill — but it
+cannot analyze an attached file, and clicking `+ file` explains exactly that.
+If that happens on a machine that does have Python, `make engine-deps` finishes
+the install and prints the engine path it wired up.
+
+### Frontend layout
+
+```
+web/
+  package.json               react 19 + vite (dev/build/preview scripts)
+  vite.config.js             /api proxy for `make web-dev`, dist/ output
+  index.html                 the Vite shell (#root, favicon, noscript fallback)
+  public/favicon.svg         copied verbatim into dist/
+  src/
+    main.jsx                 createRoot + StrictMode + SessionProvider + Dashboard
+    api/client.js            the only place that speaks HTTP (11 endpoints)
+    lib/resources.js         signature-keyed request cache (aborts stale replies)
+    lib/pipeline.js          one hook per server call, all sharing the session
+    lib/rules.js             rules-document validation for the sandbox + file picker
+    lib/uploads.js           attaching a real source file as the analyzed patch
+    lib/format.js            path/hash/count formatting, risk + delta tones, copy
+    state/session.jsx        reducer: tabs, targets, fail-on, context, runs, rules
+    styles/app.css           the whole visual system (one file, unchanged design)
+    components/ui.jsx        presentational primitives (badges, kv, snippets, …)
+    components/controls.jsx  patch/fail-on/context/runs selects + rules/file pickers
+    components/Dashboard.jsx shell: boot, header, tabs, theme, status bar, panel
+    views/OverviewView.jsx   tab 01 — one patch: score, gate verdict, metrics
+    views/EvidenceView.jsx   tab 02 — gate, findings, snippets, simulator
+    views/DeterminismView.jsx tab 03 — fingerprints, timings, per-run table
+    views/ExportsView.jsx    tab 04 — Markdown/SARIF/JSON + rules sandbox
+    views/RulesSandbox.jsx   rules editor: apply/reset/revert, load from file
+```
+
+Responses never live in component state: `lib/resources.js` keys every request
+by resource + signature, keeps a single in-flight call per key, aborts the
+previous one when the signature changes, and withholds the payload unless it
+still matches the current signature. A slow reply for an old target therefore
+cannot overwrite the screen.
+
+### Attaching a real patch file
+
+The patch select has one file picker next to it (`+ file`). Attaching is not a
+preview: the file is uploaded, stored, and becomes the analyzed target, and the
+entire pipeline runs against it.
+
+- `POST /api/targets/upload` (multipart) writes the part into
+  `.greenci/uploads/<seq>-<slug>/<filename>` inside the workspace. Storing it
+  *inside* `--workspace` is what keeps `resolveTarget`'s containment guarantee
+  intact: the snippet reader still refuses to read outside the checkout.
+- The response is a normal `Target` (`kind: "upload"`), and the dashboard selects
+  it as the analyzed patch. Because report caching is keyed by the target path
+  and every attach gets a **new** directory, re-attaching the same file produces
+  a new path — which invalidates evidence, determinism, exports *and* the
+  simulator at once. There is no partial refresh to get wrong.
+- One file per attach: the dashboard analyzes a single patch, so a request with a
+  second part is refused (400) rather than silently widening what the report is
+  about.
+- A single-file patch is displayed by its own name: the report's `target_path`
+  and every evidence path say `api.ts`, not the storage directory, while the API
+  still addresses the directory (the snippet reader needs a base directory).
+- `.greenci/` is git-ignored, wiped on startup and removed on shutdown, because
+  the registry is in memory. Files are capped at 8 MiB per attach, and only the
+  analyzer's own language table is accepted
+  (`.js .jsx .mjs .ts .tsx .py .go .java .cs .cpp .cc .c .h .rs .rb .php`) —
+  anything else would parse to zero findings and look like a clean patch.
+- Cross-origin posts are refused, since this is the one endpoint that writes.
+
+Uploads need the live analyzer: a captured fixture only exists for a bundled
+patch, so attaching in fixture mode answers 422 and the UI explains why. The
+top-right pill is the tell — `live analyzer` can accept a file, `captured
+fixtures` cannot. If it says `captured fixtures` on a machine that has Python,
+the analyzer deps are missing: run `make engine-deps` and restart the server
+(`make web` now does this for you on first run). The pill's tooltip carries the
+server's own engine error, e.g. a `ModuleNotFoundError`.
+
+### Rules as a file, not a static list
+
+The top-bar rules control used to be a fixed indicator. It is now a file picker:
+
+- Default is still the repository `rules.json` — a click opens a file dialog, and
+  picking a document validates it client-side (trim → `JSON.parse` → plain
+  object) and applies it to the session as `custom_rules`, exactly like the
+  sandbox. The pill switches to `custom rules: <file>` and grows a `⟲` button
+  that restores `rules.json`.
+- The sandbox has a matching **Load from file…** button that fills the editor
+  without applying, so an edited document can still be tweaked before it ships.
+- A rules document is still read locally with `file.text()` and sent as
+  `custom_rules`; it is never written to disk. Patch files are different — see
+  *Attaching a real patch file* above, which is a real upload.
+
+### Four tabs, one patch
+
+Every tab looks at the single patch selected in the top bar — the bundled ones or
+a file you attached.
 
 | Tab | Question it answers |
 | --- | --- |
-| **01 Patch Comparison** | Same green build, two patches — which one will hurt tomorrow? The verdict, the score delta and the "sites needed per change" table come from `--compare`. |
+| **01 Overview** | How bad is this patch? The risk score, the gate decision for the current `--fail-on`, the five metrics, and how many sites must change to alter one business rule. |
 | **02 Evidence** | Where does the risk come from? Offending lines with the violating line highlighted, the shared normalised AST, the entry points that must change together, and a simulator: pick the one site a developer edits and watch the other two go silently stale. |
 | **03 Determinism** | Is this reproducible? Re-runs the full chain N times with a fresh analyzer process per iteration, prints every SHA-256, and reports exit 0 (identical) or 3 (drift) — the CLI's own rule. |
 | **04 Exports & Rules** | What does a reviewer consume? The GitHub review comment (Markdown *and* the server-rendered HTML), SARIF 2.1.0, the canonical JSON, plus a sandbox for editing `rules.json` without touching the repository. |
@@ -300,9 +403,10 @@ rejected before anything is read.
 | --- | --- |
 | `GET /api/health` | Liveness and the resolved workspace root |
 | `GET /api/targets` | Analyzable directories plus whether the real engine is available |
+| `POST /api/targets/upload` | Stores one attached source file and returns the new `Target` (`kind: "upload"`) |
 | `GET /api/rules` | `rules.json` content, SHA-256 and validity (`exists:false` when absent) |
 | `POST /api/analyze` | Canonical report + SHA-256 + gate decision + reproduce command |
-| `POST /api/compare` | The CLI's `ComparisonReport` verbatim (`--compare`) |
+| `POST /api/compare` | The CLI's `ComparisonReport` verbatim (`--compare`); the dashboard analyzes one patch and does not call it |
 | `POST /api/verify` | Per-run SHA-256 and duration, `identical`, `exit_code` (`--verify-runs`) |
 | `POST /api/simulate` | Per-site PASS/STALE/PENDING verdicts for "tomorrow's requirement" |
 | `POST /api/export/markdown` | `review.md`; `?preview=1` returns the Markdown *and* its HTML |
@@ -346,7 +450,7 @@ scanned anything.
 | `--rules` | `rules.json` | Rules config passed to the analyzer (read-only) |
 | `--engine` | `python3 analyzer/main.py` | Analyzer command |
 | `--engine-timeout` | `60s` | Bound on a single analyzer run |
-| `--web-dir` | `<workspace>/web` | Where the assets live |
+| `--web-dir` | `<workspace>/web/dist`, else `<workspace>/web` | Where the built assets live (`GREENCI_WEB_DIR` overrides) |
 | `--demo` | repository patches | Bundled patches as `path[:label[:fallback]]`, comma-separated |
 
 The CLI's flags, output schemas and exit codes are untouched: `greenci` and
@@ -615,10 +719,16 @@ greenci/
   internal/webapi/            JSON API: routing, target sandbox, pipeline, exports
   cmd/greenci-web/            dashboard server (separate binary, CLI flags untouched)
   testdata/patch_b/           Portal / API / Batch demo scenario
-web/                          dashboard UI: vanilla ES modules + one CSS file
-  index.html                  the shell (four tabs, one sticky header)
-  src/main.js                 tab/state wiring, theme, status bar
-  src/views/                  one render function per tab
+web/                          dashboard UI: React 19 + Vite (see "Frontend layout")
+  index.html                  the Vite shell (#root, favicon, noscript fallback)
+  src/main.jsx                createRoot + SessionProvider + Dashboard
+  src/api/client.js           the only place that speaks HTTP
+  src/lib/                    request cache, per-endpoint hooks, rules, formatting
+  src/state/session.jsx       reducer: tabs, targets, fail-on, context, runs, rules
+  src/components/             shell, controls (incl. rules file picker), primitives
+  src/views/                  one component per tab
+  src/styles/app.css          the complete visual system
+  dist/                       build output, served by greenci-web (git-ignored)
 rules.json                    analyzer rules; mirrored by the UI's sandbox
 requirements.txt              pinned analyzer dependencies (baked into the image)
 analyzer/main.py              analyzer CLI: AST + rules -> RawReport JSON on stdout

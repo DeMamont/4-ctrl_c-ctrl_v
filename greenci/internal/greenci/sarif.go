@@ -230,9 +230,25 @@ func toSARIFPhysicalLocation(s EvidenceSnippet, base string) sarifPhysicalLocati
 	start := max(1, s.StartLine)
 	end := max(start, s.EndLine)
 	return sarifPhysicalLocation{
-		ArtifactLocation: sarifArtifact{URI: sarifURI(joinURIPath(base, s.File))},
+		ArtifactLocation: sarifArtifact{URI: sarifLocationURI(base, s.File)},
 		Region:           sarifRegion{StartLine: start, EndLine: end},
 	}
+}
+
+// sarifLocationURI resolves one evidence path against the target prefix.
+//
+// When the target is itself a single file (an uploaded patch, or a lone source
+// file) the engine reports evidence by bare file name, and that name is the
+// target — the URI is the target path itself. Joining the two used to produce
+// `patch.ts/patch.ts`, a URI that resolves to nothing in VS Code.
+func sarifLocationURI(base, file string) string {
+	if base == "" {
+		return sarifURI(file)
+	}
+	if path.Base(base) == file {
+		return sarifURI(base)
+	}
+	return sarifURI(joinURIPath(base, file))
 }
 
 // joinURIPath prefixes a target-relative evidence path with the target's own

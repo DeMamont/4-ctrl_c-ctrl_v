@@ -92,6 +92,12 @@ type Server struct {
 
 	engineOnce sync.Once
 	engine     EngineStatus
+
+	// uploads are the files users attached this run, newest first. uploadSeq
+	// numbers the directories so re-attaching the same file yields a new path.
+	uploadsMu sync.Mutex
+	uploads   []upload
+	uploadSeq int
 }
 
 // New validates the configuration.
@@ -140,7 +146,7 @@ func New(opts Options) (*Server, error) {
 		fallback[cleanRel(entry.Path)] = cleanRel(entry.Fallback)
 	}
 
-	return &Server{
+	server := &Server{
 		workspace: workspace,
 		rulesPath: filepath.Clean(rulesPath),
 		engineCmd: strings.TrimSpace(opts.EngineCmd),
@@ -148,7 +154,10 @@ func New(opts Options) (*Server, error) {
 		demo:      demo,
 		fallback:  fallback,
 		static:    opts.Static,
-	}, nil
+	}
+	// The upload registry lives in memory, so anything on disk is from a dead run.
+	server.pruneUploads()
+	return server, nil
 }
 
 // Handler returns the routed API. Unknown /api/ paths return JSON, so a typo in
@@ -161,6 +170,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/rules", s.handleRules)
 	mux.HandleFunc("POST /api/analyze", s.handleAnalyze)
 	mux.HandleFunc("POST /api/compare", s.handleCompare)
+	mux.HandleFunc("POST /api/targets/upload", s.handleUpload)
 	mux.HandleFunc("POST /api/verify", s.handleVerify)
 	mux.HandleFunc("POST /api/simulate", s.handleSimulate)
 	mux.HandleFunc("POST /api/export/markdown", s.handleExportMarkdown)

@@ -1,7 +1,9 @@
 package webapi
 
 import (
+	"bytes"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -650,13 +652,14 @@ func TestTargetEscapingWorkspaceIsRejected(t *testing.T) {
 	server := testServer(t)
 	handler := server.Handler()
 
+	// A regular file inside the workspace is a valid target (that is how one side
+	// of a two-file comparison is addressed), so it is not in this list.
 	for _, target := range []string{
 		"../etc",
 		"testdata/../../..",
 		"/etc",
 		".",
 		"",
-		"greenci/testdata/patch_b/src/api.ts",
 	} {
 		t.Run(target, func(t *testing.T) {
 			rec := post(t, handler, "/api/analyze", map[string]any{"target": target})
@@ -1083,6 +1086,319 @@ func TestSandboxRulesAllowedOnLiveAnalyzer(t *testing.T) {
 		if strings.Contains(warning, "captured report") {
 			t.Errorf("warning = %q, want no fixture fallback under a live analyzer", warning)
 		}
+	}
+}
+
+// uploadRequest is the multipart attach request the dashboard sends.
+func uploadRequest(t *testing.T, handler http.Handler, files map[string]string, origin string) *httptest.ResponseRecorder {
+	t.Helper()
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	for name, content := range files {
+		part, err := writer.CreateFormFile("file", name)
+		if err != nil {
+			t.Fatalf("building multipart part: %v", err)
+		}
+		if _, err := part.Write([]byte(content)); err != nil {
+			t.Fatalf("writing multipart part: %v", err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("closing multipart writer: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/targets/upload", &body)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func uploadOne(t *testing.T, handler http.Handler, name, content string) UploadResponse {
+	t.Helper()
+	rec := uploadRequest(t, handler, map[string]string{name: content}, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload status = %d: %s", rec.Code, rec.Body.String())
+	}
+	return decode[UploadResponse](t, rec)
+}
+
+// TestUploadRunsTheWholePipeline is the point of the feature: a file the user
+// attaches becomes a target the entire pipeline can run on, and the report names
+// that file rather than the storage directory.
+func TestUploadRunsTheWholePipeline(t *testing.T) {
+	handler := engineServer(t).Handler()
+
+	uploaded := uploadOne(t, handler, "api.ts", "export const rate = a * b;\n")
+	if uploaded.Target.Kind != "upload" {
+		t.Errorf("kind = %q, want upload", uploaded.Target.Kind)
+	}
+	if uploaded.Target.Label != "api.ts" {
+		t.Errorf("label = %q, want the attached file name", uploaded.Target.Label)
+	}
+	if len(uploaded.Files) != 1 || uploaded.Files[0] != "api.ts" {
+		t.Errorf("files = %v, want [api.ts]", uploaded.Files)
+	}
+
+	rec := post(t, handler, "/api/analyze", map[string]any{"target": uploaded.Target.Path})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("analyze status = %d: %s", rec.Code, rec.Body.String())
+	}
+	analysis := decode[AnalyzeResponse](t, rec)
+	if analysis.Source != SourceEngine {
+		t.Errorf("source = %q, want engine", analysis.Source)
+	}
+	if analysis.Report.TargetPath != "api.ts" {
+		t.Errorf("target_path = %q, want the file name", analysis.Report.TargetPath)
+	}
+
+	// Every consumer must answer for the attached patch, not just analyze.
+	for _, endpoint := range []string{"/api/export/sarif", "/api/export/json", "/api/export/markdown", "/api/simulate"} {
+		if got := post(t, handler, endpoint, map[string]any{"target": uploaded.Target.Path}); got.Code != http.StatusOK {
+			t.Errorf("%s status = %d: %s", endpoint, got.Code, got.Body.String())
+		}
+	}
+
+	compare := post(t, handler, "/api/compare", map[string]any{
+		"target_a": uploaded.Target.Path,
+		"target_b": "greenci/testdata/patch_b",
+	})
+	if compare.Code != http.StatusOK {
+		t.Fatalf("compare status = %d: %s", compare.Code, compare.Body.String())
+	}
+}
+
+// TestUploadListsTargetAndInvalidatesOnReattach pins the two behaviours the UI
+// leans on: the new target is listed, and attaching the same file again yields a
+// different path so no cached report can survive it.
+func TestUploadListsTargetAndInvalidatesOnReattach(t *testing.T) {
+	handler := engineServer(t).Handler()
+
+	first := uploadOne(t, handler, "batch.ts", "const x = 1;\n")
+	second := uploadOne(t, handler, "batch.ts", "const x = 1;\n")
+
+	if first.Target.Path == second.Target.Path {
+		t.Fatalf("re-attaching reused the path %q; every cached report would survive it", first.Target.Path)
+	}
+
+	listed := decode[struct {
+		Targets []Target `json:"targets"`
+	}](t, get(t, handler, "/api/targets"))
+	if len(listed.Targets) == 0 {
+		t.Fatal("GET /api/targets returned nothing")
+	}
+	if listed.Targets[0].Path != second.Target.Path {
+		t.Errorf("first target = %q, want the newest attachment %q", listed.Targets[0].Path, second.Target.Path)
+	}
+
+	found := false
+	for _, target := range listed.Targets {
+		if target.Path == first.Target.Path {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("the first attachment %q disappeared from the list", first.Target.Path)
+	}
+}
+
+// TestUploadAcceptsOneOrTwoFiles pins the contract the dashboard relies on: one
+// file is one patch, two files are one patch made of two files (the comparison
+// the dashboard offers). A third file is refused rather than silently widening
+// what the report is about.
+func TestUploadAcceptsOneOrTwoFiles(t *testing.T) {
+	handler := engineServer(t).Handler()
+
+	rec := uploadRequest(t, handler, map[string]string{"api.ts": "const x = 1;\n", "batch.ts": "const y = 2;\n"}, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("two-file upload status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	uploaded := decode[UploadResponse](t, rec)
+	if len(uploaded.Files) != 2 {
+		t.Errorf("files = %v, want both stored names", uploaded.Files)
+	}
+	if len(uploaded.Target.Files) != 2 {
+		t.Errorf("target.files = %v, want the list to survive the round-trip", uploaded.Target.Files)
+	}
+	if uploaded.Target.Label != uploaded.Files[0]+" +1" {
+		t.Errorf("label = %q, want %q", uploaded.Target.Label, uploaded.Files[0]+" +1")
+	}
+
+	rec = uploadRequest(t, handler, map[string]string{
+		"a.ts": "const a = 1;\n", "b.ts": "const b = 2;\n", "c.ts": "const c = 3;\n",
+	}, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("three-file upload status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	if body := decode[errorBody](t, rec); !strings.Contains(body.Error, "too many files") {
+		t.Errorf("error = %q, want it to explain the two-file limit", body.Error)
+	}
+}
+
+// TestTwoFileAttachReportsCrossFileDuplicates is what the combined mode of the
+// dashboard shows: one analysis over both attached files, so a rule duplicated
+// between them is one cluster rather than two clean files.
+func TestTwoFileAttachReportsCrossFileDuplicates(t *testing.T) {
+	server := engineServer(t)
+	handler := server.Handler()
+
+	rec := uploadRequest(t, handler, map[string]string{"api.ts": "const x = 1;\n", "batch.ts": "const y = 2;\n"}, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload status = %d: %s", rec.Code, rec.Body.String())
+	}
+	uploaded := decode[UploadResponse](t, rec)
+	if !uploaded.Target.IsComparison() {
+		t.Fatalf("target.files = %v, want a two-file target", uploaded.Target.Files)
+	}
+
+	// The report names both files instead of the storage directory, because the
+	// storage directory is not something the user can act on.
+	if got := server.displayTarget(uploaded.Target.Path); got != uploaded.Files[0]+" + "+uploaded.Files[1] {
+		t.Errorf("displayTarget = %q, want both file names", got)
+	}
+
+	// One side of the comparison is one file inside the attached directory.
+	side := uploaded.Target.Path + "/" + uploaded.Files[0]
+	analyzed := post(t, handler, "/api/analyze", map[string]any{"target": side})
+	if analyzed.Code != http.StatusOK {
+		t.Fatalf("analyze one side status = %d: %s", analyzed.Code, analyzed.Body.String())
+	}
+	if got := decode[AnalyzeResponse](t, analyzed).Report.TargetPath; got != uploaded.Files[0] {
+		t.Errorf("target_path = %q, want the single file name", got)
+	}
+
+	if got := server.comparisonLabels(side, uploaded.Target.Path+"/"+uploaded.Files[1]); got != [2]string{uploaded.Files[0], uploaded.Files[1]} {
+		t.Errorf("labels = %v, want the two attached file names", got)
+	}
+}
+
+func TestUploadRejectsUnsupportedTypes(t *testing.T) {
+	handler := engineServer(t).Handler()
+
+	rec := uploadRequest(t, handler, map[string]string{"notes.txt": "hello"}, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	if body := decode[errorBody](t, rec); !strings.Contains(body.Detail, "accepted") {
+		t.Errorf("detail = %q, want it to list the accepted extensions", body.Detail)
+	}
+}
+
+func TestUploadRejectsCrossOriginRequests(t *testing.T) {
+	handler := engineServer(t).Handler()
+
+	rec := uploadRequest(t, handler, map[string]string{"api.ts": "x"}, "http://evil.example")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestUploadNeedsLiveAnalyzer keeps the failure honest: a file that was never
+// analyzed has no captured report, so fixture mode cannot pretend to run it.
+func TestUploadNeedsLiveAnalyzer(t *testing.T) {
+	handler := testServer(t).Handler()
+
+	rec := uploadRequest(t, handler, map[string]string{"api.ts": "x"}, "")
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422: %s", rec.Code, rec.Body.String())
+	}
+	if body := decode[errorBody](t, rec); !strings.Contains(body.Error, "live analyzer") {
+		t.Errorf("error = %q, want it to explain the analyzer requirement", body.Error)
+	}
+}
+
+func TestComparisonNamesColumnsAfterTheComparedPatches(t *testing.T) {
+	handler := engineServer(t).Handler()
+
+	uploaded := uploadOne(t, handler, "risk.ts", "const x = 1;\n")
+	rec := post(t, handler, "/api/compare", map[string]any{
+		"target_a": uploaded.Target.Path,
+		"target_b": "greenci/testdata/patch_b",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	payload := decode[struct {
+		Comparison struct {
+			Verdict string `json:"verdict"`
+		} `json:"comparison"`
+	}](t, rec)
+	if strings.TrimSpace(payload.Comparison.Verdict) == "" {
+		t.Fatal("verdict is empty")
+	}
+	// The comparison must describe the patches that were compared. The fake
+	// engine returns the same report for both sides, so the verdict is the
+	// "equivalent" branch; what matters here is that it never names a bundled
+	// demo the user is not looking at.
+	if strings.Contains(payload.Comparison.Verdict, "Patch A") {
+		t.Errorf("verdict = %q, still names the bundled Patch A", payload.Comparison.Verdict)
+	}
+}
+
+// TestComparisonLabelsUseTheAttachedFileName pins the naming rule directly: it
+// is the only thing that decides whether a verdict says "prefer api.ts" or
+// "prefer Patch A".
+func TestComparisonLabelsUseTheAttachedFileName(t *testing.T) {
+	server := engineServer(t)
+	attached := uploadOne(t, server.Handler(), "api.ts", "const x = 1;\n")
+
+	if got := server.displayName(attached.Target.Path); got != "api.ts" {
+		t.Errorf("displayName(upload) = %q, want the file name", got)
+	}
+	// engineServer's demo targets carry labels, exactly as the repository's do.
+	if got := server.displayName("greenci/testdata/patch_b"); got != "Patch B (risky)" {
+		t.Errorf("displayName(labelled fixture) = %q, want the demo label", got)
+	}
+
+	labels := server.comparisonLabels(attached.Target.Path, "greenci/testdata/patch_b")
+	// The bundled label trims to "Patch B", which is also the column heading, so
+	// a mixed comparison names both sides unambiguously instead.
+	if labels != [2]string{"api.ts", "patch_b"} {
+		t.Errorf("labels = %v, want the attached name and the patch directory", labels)
+	}
+
+	if got := server.comparisonLabels("greenci/testdata/patch_a", "greenci/testdata/patch_b"); got != [2]string{"Patch A (clean)", "Patch B (risky)"} {
+		t.Errorf("labels = %v, want the bundled demo labels", got)
+	}
+	// Same file attached twice: indistinguishable by name, so the columns fall
+	// back to their headings rather than showing a verdict about "api.ts".
+	other := uploadOne(t, server.Handler(), "api.ts", "const y = 2;\n")
+	if got := server.comparisonLabels(attached.Target.Path, other.Target.Path); got != [2]string{"Patch A", "Patch B"} {
+		t.Errorf("labels = %v, want the fallback headings for two attachments", got)
+	}
+}
+
+// TestUploadSlugifiesDirectory keeps the storage path a plain workspace path: a
+// file name can never introduce a separator or a traversal.
+func TestUploadSlugifiesDirectory(t *testing.T) {
+	handler := engineServer(t).Handler()
+
+	uploaded := uploadOne(t, handler, "my ..patch.ts", "const x = 1;\n")
+	if strings.Contains(uploaded.Target.Path, "..") {
+		t.Errorf("path = %q, must not contain a traversal", uploaded.Target.Path)
+	}
+	if !strings.HasPrefix(uploaded.Target.Path, uploadsDir+"/") {
+		t.Errorf("path = %q, want it under %s", uploaded.Target.Path, uploadsDir)
+	}
+}
+
+func TestUploadIsRemovedOnClose(t *testing.T) {
+	server := engineServer(t)
+	uploaded := uploadOne(t, server.Handler(), "api.ts", "const x = 1;\n")
+
+	root := filepath.Join(server.workspace, filepath.FromSlash(uploadsDir))
+	if _, err := os.Stat(root); err != nil {
+		t.Fatalf("attachment directory missing before Close: %v", err)
+	}
+	if err := server.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(server.workspace, filepath.FromSlash(uploaded.Target.Path))); !os.IsNotExist(err) {
+		t.Errorf("attachment %q survived Close", uploaded.Target.Path)
 	}
 }
 
