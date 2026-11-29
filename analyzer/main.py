@@ -105,6 +105,7 @@ def load_rules_config(rules_path: str | None) -> dict[str, Any]:
 
     return config
 
+
 def to_relative_posix(file_path: str, target_root: Path) -> str:
     """Converts a file path to a POSIX path strictly relative to target_root."""
     p = Path(file_path).resolve()
