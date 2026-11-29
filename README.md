@@ -76,10 +76,29 @@ produced it.
 | `weights.HIGH_COMPLEXITY` | `15` | Per decision point above `max_allowed_branches` (at least once) |
 | `weights.MAGIC_LITERAL` | `8` | Per hardcoded literal inside a condition, comparison or arithmetic |
 | `thresholds.medium` / `thresholds.high` | `25` / `50` | `risk_score = min(100, Σ weights)`; `≥ medium` → MEDIUM, `≥ high` → HIGH |
+| `thresholds.duplication.min_copies` | `2` | Definitions needed to form a duplicate cluster (the loader clamps it to at least `2`) |
+| `thresholds.duplication.min_lines` | *(unset)* | Shortcut: sets `min_tokens_for_duplicate` to `max(3, 2 × min_lines)` and overrides the token floor |
+
+Both spellings of the structural knobs are accepted, because the repository file
+is flat while the dashboard sandbox nests them under `thresholds`. When a
+document carries both, the nested one wins:
+
+| Canonical | Also accepted (wins over canonical) |
+| --- | --- |
+| `min_tokens_for_duplicate` | `thresholds.min_tokens_for_duplicate`, `thresholds.duplication.min_lines` |
+| `max_allowed_branches` | `thresholds.max_allowed_branches` |
+| `max_allowed_depth` | `thresholds.max_nesting_depth`, `thresholds.max_allowed_depth` |
+| `safe_literals` | `magic_numbers.allow` |
+| `weights.DUPLICATE_BUSINESS_RULE` | `weights.duplicated_business_rule` |
+| `weights.HIGH_COMPLEXITY` | `weights.deep_nesting` |
+| `weights.MAGIC_LITERAL` | `weights.magic_numbers` |
+| `thresholds.medium` / `thresholds.high` | `risk_levels.medium` / `risk_levels.high` |
 
 Unknown keys are ignored; a missing file falls back to these defaults with a
-warning on stderr. Try changes without touching the repository in the
-dashboard's rules sandbox (tab 04), or with
+warning on stderr. `GET /api/rules` serves the same table as `schema` alongside
+the effective document, which is what the dashboard's rules editor (tab 04) is
+built from — every change there re-runs the analyzer and shows the new
+`rules_hash`. The same can be done headlessly with
 `python3 benchmarks/run_benchmarks.py --rules my-rules.json`.
 
 ## Continuous integration

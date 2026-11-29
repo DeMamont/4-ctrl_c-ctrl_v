@@ -1,8 +1,11 @@
 from __future__ import annotations
 import json
+import tempfile
 import unittest
+from pathlib import Path
 
-from src.engine import RuleEngine
+from analyzer.main import load_rules_config
+from src.engine import DEFAULT_RULES_CONFIG, RuleEngine
 from src.models import RiskLevel
 
 
@@ -132,6 +135,121 @@ function processOrder(o) {
         self.assertEqual(report.risk_level, RiskLevel.LOW)
         self.assertTrue(report.passed_gate)
         self.assertEqual(report.findings, [])
+
+
+class TestRulesConfig(unittest.TestCase):
+    """load_rules_config is the schema every rules document goes through, so a
+    spelling it does not read is a knob the dashboard would lie about."""
+
+    def config_for(self, document) -> dict:
+        directory = tempfile.mkdtemp()
+        path = Path(directory) / "rules.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        try:
+            return load_rules_config(str(path))
+        finally:
+            path.unlink()
+            Path(directory).rmdir()
+
+    def test_flat_and_nested_spellings_agree(self):
+        """The repository file is flat, the dashboard sandbox nests; both must map to one config."""
+        flat = self.config_for({
+            "min_tokens_for_duplicate": 7,
+            "max_allowed_branches": 2,
+            "max_allowed_depth": 4,
+            "safe_literals": ["2"],
+            "weights": {"MAGIC_LITERAL": 12},
+            "thresholds": {"medium": 10, "high": 20},
+        })
+        nested = self.config_for({
+            "thresholds": {
+                "min_tokens_for_duplicate": 7,
+                "max_allowed_branches": 2,
+                "max_nesting_depth": 4,
+                "medium": 10,
+                "high": 20,
+            },
+            "magic_numbers": {"allow": ["2"]},
+            "weights": {"magic_numbers": 12},
+        })
+
+        self.assertEqual(flat, nested)
+        self.assertEqual(flat["min_tokens_for_duplicate"], 7)
+        self.assertEqual(flat["max_allowed_branches"], 2)
+        self.assertEqual(flat["max_allowed_depth"], 4)
+        self.assertEqual(flat["weights"]["MAGIC_LITERAL"], 12)
+        self.assertEqual(flat["thresholds"], {"medium": 10, "high": 20})
+        self.assertEqual(flat["safe_literals"], {"2"})
+
+    def test_nested_spelling_wins_over_flat(self):
+        """A document carrying both means the more specific one, as the README states."""
+        config = self.config_for({
+            "max_allowed_branches": 9,
+            "max_allowed_depth": 9,
+            "thresholds": {"max_allowed_branches": 2, "max_nesting_depth": 1},
+        })
+
+        self.assertEqual(config["max_allowed_branches"], 2)
+        self.assertEqual(config["max_allowed_depth"], 1)
+
+    def test_structural_knobs_are_clamped(self):
+        """Zero or negative values cannot reach the engine, so the schema minimum holds."""
+        clamped = {
+            "max_allowed_branches": (0, 1),
+            "max_allowed_depth": (-5, 1),
+            "min_tokens_for_duplicate": (0, 1),
+        }
+        for key, (raw, want) in clamped.items():
+            with self.subTest(key=key):
+                self.assertEqual(self.config_for({key: raw})[key], want)
+
+        self.assertEqual(
+            self.config_for({"thresholds": {"duplication": {"min_copies": 1}}})["min_copies"],
+            2,
+        )
+
+    def test_every_knob_changes_rules_hash(self):
+        """A report names its rules by hash; a knob that leaves the hash alone is ignored."""
+        default_hash = RuleEngine()._compute_rules_hash()
+        documents = [
+            {"max_allowed_branches": 1},
+            {"max_allowed_depth": 1},
+            {"min_tokens_for_duplicate": 1},
+            {"safe_literals": []},
+            {"weights": {"DUPLICATE_BUSINESS_RULE": 10}},
+            {"thresholds": {"medium": 10}},
+            {"thresholds": {"duplication": {"min_copies": 3}}},
+            {"thresholds": {"duplication": {"min_lines": 30}}},
+        ]
+        for document in documents:
+            with self.subTest(document=document):
+                hashed = RuleEngine(config=self.config_for(document))._compute_rules_hash()
+                self.assertNotEqual(hashed, default_hash, f"{document} is silently ignored")
+
+    def test_min_lines_shortcut_becomes_a_token_floor(self):
+        """min_lines is a shortcut for tokens: two tokens per line, never below three."""
+        self.assertEqual(
+            self.config_for({"thresholds": {"duplication": {"min_lines": 1}}})["min_tokens_for_duplicate"],
+            3,
+        )
+        self.assertEqual(
+            self.config_for({"thresholds": {"duplication": {"min_lines": 30}}})["min_tokens_for_duplicate"],
+            60,
+        )
+
+    def test_malformed_documents_fall_back_to_defaults(self):
+        """A broken file must not crash a demo; the warning goes to stderr."""
+        directory = tempfile.mkdtemp()
+        path = Path(directory) / "rules.json"
+        path.write_text("{not json", encoding="utf-8")
+        try:
+            self.assertEqual(load_rules_config(str(path)), DEFAULT_RULES_CONFIG)
+        finally:
+            path.unlink()
+            Path(directory).rmdir()
+
+        self.assertEqual(load_rules_config(None), DEFAULT_RULES_CONFIG)
+        self.assertEqual(load_rules_config("/nonexistent/rules.json"), DEFAULT_RULES_CONFIG)
 
 
 if __name__ == "__main__":

@@ -145,6 +145,10 @@ function StatusBar() {
       <span>
         fail-on: <b>{state.failOn}</b>
       </span>
+      <span className="sep">|</span>
+      <span title={state.customRules ? 'A sandbox rules document is applied to this session' : 'The repository rules.json is in effect'}>
+        rules: <b>{state.customRules ? state.customRulesLabel || 'sandbox' : 'rules.json'}</b>
+      </span>
       {state.engine ? (
         <>
           <span className="sep">|</span>

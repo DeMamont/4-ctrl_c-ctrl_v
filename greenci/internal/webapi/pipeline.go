@@ -21,6 +21,9 @@ type input struct {
 	Context     *int            `json:"context"`
 	Runs        int             `json:"runs"`
 	CustomRules json.RawMessage `json:"custom_rules"`
+	// RulesLabel names a sandbox rules document so a report can say which one it
+	// ran under. It never affects the analysis: the document itself is the rules.
+	RulesLabel string `json:"rules_label"`
 }
 
 func (in input) contextLines() int {
