@@ -22,6 +22,12 @@ func NewSnippetReader(baseDir string) (*SnippetReader, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolving base directory %q: %w", baseDir, err)
 	}
+	// A single file can be the analyzed target on its own. The analyzer reports
+	// locations as the bare file name in that case, so the file's directory is
+	// what those names resolve against.
+	if info, statErr := os.Stat(abs); statErr == nil && info.Mode().IsRegular() {
+		abs = filepath.Dir(abs)
+	}
 	return &SnippetReader{baseDir: abs, cache: make(map[string][]string)}, nil
 }
 

@@ -18,11 +18,20 @@ type Target struct {
 	Path string `json:"path"`
 	// Label is the short name shown in the UI.
 	Label string `json:"label"`
-	// Kind groups the target: "benchmark" or "fixture".
+	// Kind groups the target: "benchmark", "fixture" or "upload".
 	Kind string `json:"kind"`
 	// EngineReady reports whether the real analyzer can run on this target;
 	// otherwise a captured fixture report is used.
 	EngineReady bool `json:"engine_ready"`
+	// Files names the stored files behind an attached target: one for a normal
+	// analysis, two when the attach was meant to be compared. Empty for the
+	// bundled patches, which are directories.
+	Files []string `json:"files,omitempty"`
+}
+
+// IsComparison reports whether this target holds the two files of a comparison.
+func (t Target) IsComparison() bool {
+	return len(t.Files) == 2
 }
 
 // fixtureTargets are the committed demo patches with their captured reports.
@@ -35,29 +44,34 @@ func (s *Server) demoTargets() []DemoTarget {
 // analyzer branch is checked out next to ours.
 func (s *Server) Targets() []Target {
 	status := s.engineStatus()
-	out := make([]Target, 0, 8)
 	seen := make(map[string]struct{})
 
-	add := func(rel, label, kind string) {
-		if _, ok := seen[rel]; ok {
-			return
+	addTarget := func(out []Target, target Target) []Target {
+		if _, ok := seen[target.Path]; ok {
+			return out
 		}
-		seen[rel] = struct{}{}
-		out = append(out, Target{
-			Path:        rel,
-			Label:       label,
-			Kind:        kind,
-			EngineReady: status.Available,
-		})
+		seen[target.Path] = struct{}{}
+		target.EngineReady = target.Kind == "upload" || status.Available
+		return append(out, target)
 	}
 
+	// Attached files come first: they are what the user is actually looking at.
+	// The whole target is copied, not rebuilt: the file list is what tells the
+	// dashboard that one attachment carries a second file to compare.
+	var out []Target
+	for _, attached := range s.registeredUploads() {
+		out = addTarget(out, attached.Target)
+	}
 	for _, dir := range s.benchmarkDirs() {
-		add(dir, "benchmark / "+strings.TrimPrefix(dir, "benchmarks/"), "benchmark")
+		out = addTarget(out, Target{Path: dir, Label: "benchmark / " + strings.TrimPrefix(dir, "benchmarks/"), Kind: "benchmark"})
 	}
 	for _, fixture := range s.demoTargets() {
 		if s.isDir(fixture.Path) {
-			add(cleanRel(fixture.Path), fixture.Label, "fixture")
+			out = addTarget(out, Target{Path: cleanRel(fixture.Path), Label: fixture.Label, Kind: "fixture"})
 		}
+	}
+	if out == nil {
+		out = []Target{}
 	}
 	return out
 }
@@ -112,9 +126,9 @@ func (s *Server) isDir(rel string) bool {
 	return err == nil && info.IsDir()
 }
 
-// resolveTarget maps a request path onto an absolute directory inside the
-// workspace. Anything that escapes the root, or is not a directory, is
-// rejected: the server must never read outside the checkout.
+// resolveTarget maps a request path onto an absolute path inside the workspace,
+// either a directory to scan or one file to read on its own. Anything that
+// escapes the root is rejected: the server must never read outside the checkout.
 func (s *Server) resolveTarget(raw string) (rel string, abs string, err error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -150,8 +164,8 @@ func (s *Server) resolveTarget(raw string) (rel string, abs string, err error) {
 	if err != nil {
 		return "", "", fmt.Errorf("target %q is not accessible: %w", trimmed, err)
 	}
-	if !info.IsDir() {
-		return "", "", fmt.Errorf("target %q is not a directory", trimmed)
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		return "", "", fmt.Errorf("target %q is neither a file nor a directory", trimmed)
 	}
 
 	return filepath.ToSlash(relPath), candidate, nil
