@@ -209,7 +209,7 @@ export function RulesSource() {
       : 'rules: rules.json';
   const hint = active
     ? 'Custom rules are active in this session. Click to choose another file; ⟲ restores rules.json.'
-    : `Using ${rules.data?.path || 'rules.json'}. Click to choose your own rules file.`;
+    : `Using ${rules.data?.path || 'rules.json'}. Click to choose your own rules file, or edit the fields in the Rules sandbox.`;
 
   return (
     <div className="rules-source">

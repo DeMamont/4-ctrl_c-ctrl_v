@@ -54,6 +54,9 @@ export function useAnalyze() {
         fail_on: state.failOn,
         context: state.context,
         custom_rules: state.customRules,
+        // Only a name for the document, so the response can say which rules it
+        // ran under. The document itself is what changes the analysis.
+        rules_label: state.customRulesLabel,
       }, signal),
       { enabled: Boolean(target) },
     ),

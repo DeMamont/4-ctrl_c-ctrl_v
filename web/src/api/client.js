@@ -22,10 +22,47 @@ export class ApiError extends Error {
  */
 
 /**
+ * @typedef {Object} RulesOrigin
+ * @property {boolean} custom true when a sandbox document was sent
+ * @property {string} [label] that document's name
+ * @property {string} [path] the repository file, when nothing was sent
+ */
+
+/**
+ * @typedef {Object} RulesField
+ * @property {string} key canonical dot path
+ * @property {string} label short name for the input
+ * @property {'number'|'strings'} kind which input to render
+ * @property {any} default the value a run uses when nothing sets it
+ * @property {number} [min] lower bound the analyzer clamps to
+ * @property {number} [max] upper bound
+ * @property {string} [unit] what the number counts
+ * @property {string} effect what moving this value does to a report
+ * @property {boolean} [advanced] rarely touched; hidden behind a disclosure
+ * @property {string[]} order every accepted spelling, weakest first
+ */
+
+/**
+ * @typedef {Object} RulesResponse
+ * @property {string} path
+ * @property {boolean} exists
+ * @property {boolean} valid
+ * @property {object|null} content
+ * @property {string} raw
+ * @property {string} sha256
+ * @property {boolean} defaults
+ * @property {object} default_document
+ * @property {object} effective the document a run would use
+ * @property {RulesField[]} schema the knobs that change a score
+ * @property {string[]} [warnings]
+ */
+
+/**
  * @typedef {Object} AnalyzeResponse
  * @property {FinalReport} report
  * @property {GateDecision} gate
  * @property {'engine'|'fixture'} source
+ * @property {RulesOrigin} rules which document produced this report
  * @property {string} sha256
  * @property {string} reproduce_command
  * @property {string[]} warnings
