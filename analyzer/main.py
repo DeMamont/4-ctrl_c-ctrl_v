@@ -65,15 +65,28 @@ def load_rules_config(rules_path: str | None) -> Dict[str, Any]:
                 if src_key in user_weights:
                     config["weights"][dst_key] = int(user_weights[src_key])
 
-        # 3. Structural thresholds
+        # 3. Structural thresholds. The repository rules.json spells these at the
+        # top level; the dashboard sandbox nests them under `thresholds`. Read
+        # both, because a document that says `max_allowed_branches` must not be
+        # silently ignored just because it is not nested.
+        if "max_allowed_branches" in user_cfg:
+            config["max_allowed_branches"] = max(1, int(user_cfg["max_allowed_branches"]))
+        if "max_allowed_depth" in user_cfg:
+            config["max_allowed_depth"] = max(1, int(user_cfg["max_allowed_depth"]))
+        if "min_tokens_for_duplicate" in user_cfg:
+            config["min_tokens_for_duplicate"] = max(1, int(user_cfg["min_tokens_for_duplicate"]))
+
+        # The nested spelling is the more specific of the two, so it wins.
         user_thresh = user_cfg.get("thresholds")
         if isinstance(user_thresh, dict):
             if "max_nesting_depth" in user_thresh:
-                config["max_allowed_depth"] = int(user_thresh["max_nesting_depth"])
+                config["max_allowed_depth"] = max(1, int(user_thresh["max_nesting_depth"]))
             if "max_allowed_depth" in user_thresh:
-                config["max_allowed_depth"] = int(user_thresh["max_allowed_depth"])
+                config["max_allowed_depth"] = max(1, int(user_thresh["max_allowed_depth"]))
             if "max_allowed_branches" in user_thresh:
-                config["max_allowed_branches"] = int(user_thresh["max_allowed_branches"])
+                config["max_allowed_branches"] = max(1, int(user_thresh["max_allowed_branches"]))
+            if "min_tokens_for_duplicate" in user_thresh:
+                config["min_tokens_for_duplicate"] = max(1, int(user_thresh["min_tokens_for_duplicate"]))
 
             dup_cfg = user_thresh.get("duplication")
             if isinstance(dup_cfg, dict):

@@ -546,6 +546,55 @@ func TestCustomRulesDoNotTouchRepository(t *testing.T) {
 	}
 }
 
+// TestAnalyzeNamesTheRulesItRan requires every report to say which rules
+// document produced it, so the dashboard can show "repository" or "sandbox"
+// next to the score instead of leaving the reader to guess.
+func TestAnalyzeNamesTheRulesItRan(t *testing.T) {
+	server := testServer(t)
+	handler := server.Handler()
+
+	rec := post(t, handler, "/api/analyze", map[string]any{
+		"target": "greenci/testdata/patch_b",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	body := decode[struct {
+		Rules rulesOrigin `json:"rules"`
+	}](t, rec)
+	if body.Rules.Custom {
+		t.Error("rules.custom = true, want false without a sandbox document")
+	}
+	if got, want := body.Rules.Path, "rules.json"; got != want {
+		t.Errorf("rules.path = %q, want %q", got, want)
+	}
+}
+
+func TestAnalyzeEchoesTheSandboxRulesLabel(t *testing.T) {
+	handler := engineServer(t).Handler()
+
+	rec := post(t, handler, "/api/analyze", map[string]any{
+		"target":       "greenci/testdata/patch_b",
+		"custom_rules": customRules(),
+		"rules_label":  "sandbox",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	body := decode[struct {
+		Rules rulesOrigin `json:"rules"`
+	}](t, rec)
+	if !body.Rules.Custom {
+		t.Error("rules.custom = false, want true for a sandbox document")
+	}
+	if got, want := body.Rules.Label, "sandbox"; got != want {
+		t.Errorf("rules.label = %q, want %q", got, want)
+	}
+	if body.Rules.Path != "" {
+		t.Errorf("rules.path = %q, want it empty when a sandbox document ran", body.Rules.Path)
+	}
+}
+
 func TestCustomRulesMustBeAnObject(t *testing.T) {
 	server := testServer(t)
 	rec := post(t, server.Handler(), "/api/analyze", `{"target":"greenci/testdata/patch_b","custom_rules":[1,2,3]}`)

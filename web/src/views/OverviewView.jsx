@@ -1,5 +1,6 @@
 import { useAnalyze } from '../lib/pipeline.js';
 import { count } from '../lib/format.js';
+import { useRuleApplication } from '../lib/rules.js';
 import { useComparisonSides, useSession } from '../state/session.jsx';
 import { ComparePanel } from './ComparePanel.jsx';
 import {
@@ -137,6 +138,7 @@ function SingleOverview({ pair, toggle }) {
 
   const { report, gate, sha256, source, reproduce_command: reproduce, warnings } = analyze.data;
   const findings = report.findings || [];
+  const rules = analyze.data.rules || null;
   const clusters = report.metrics?.duplication_count ?? 0;
   const sites = sitesCell(report);
 
@@ -173,6 +175,8 @@ function SingleOverview({ pair, toggle }) {
         <div className="hero-meta">
           <ProvenanceBar engine={report.engine} sha256={sha256} source={source} />
         </div>
+
+        <RulesLine rules={rules} gate={gate} />
       </section>
 
       <div className="grid grid-2">
@@ -196,6 +200,38 @@ function SingleOverview({ pair, toggle }) {
           <WarningsList warnings={warnings} />
         </section>
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * RulesLine names the rules behind the score, and offers the way back when the
+ * score comes from a sandbox document rather than the repository file.
+ *
+ * Everything here is server-provided: the hash is the one the analyzer printed,
+ * the label names the document that was sent as custom_rules.
+ */
+function RulesLine({ rules, gate }) {
+  const { reset } = useRuleApplication();
+  if (!rules) return null;
+
+  const custom = Boolean(rules.custom);
+  return (
+    <div className="hero-rules">
+      <span className="hero-rules-label">rules</span>
+      {custom ? (
+        <>
+          <Pill tone="warn" dot>{`sandbox: ${rules.label || 'custom'}`}</Pill>
+          <button type="button" className="link-btn" onClick={reset}>
+            back to the repository rules
+          </button>
+        </>
+      ) : (
+        <Pill dot>{rules.path || 'rules.json'}</Pill>
+      )}
+      <span className="hero-rules-note">
+        {`${gate.fail_on === 'none' ? '--fail-on none' : `--fail-on ${gate.fail_on}`} is judged on the score these rules produce`}
+      </span>
     </div>
   );
 }

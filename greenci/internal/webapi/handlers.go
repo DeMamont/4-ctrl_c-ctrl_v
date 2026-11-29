@@ -23,8 +23,20 @@ type AnalyzeResponse struct {
 	SHA256           string              `json:"sha256"`
 	Source           string              `json:"source"`
 	Gate             gate                `json:"gate"`
+	Rules            rulesOrigin         `json:"rules"`
 	ReproduceCommand string              `json:"reproduce_command"`
 	Warnings         []string            `json:"warnings"`
+}
+
+// rulesOrigin says which document produced a report, so the dashboard can name
+// the rules next to the score instead of only showing a hash.
+type rulesOrigin struct {
+	// Custom reports whether a sandbox document was sent with the request.
+	Custom bool `json:"custom"`
+	// Label names that document; the frontend supplies it, the server echoes it.
+	Label string `json:"label,omitempty"`
+	// Path is the repository file in effect when no document was sent.
+	Path string `json:"path,omitempty"`
 }
 
 func (s *Server) handleTargets(w http.ResponseWriter, _ *http.Request) {
@@ -34,20 +46,57 @@ func (s *Server) handleTargets(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+// rulesPayload is the answer of GET /api/rules: the repository document as it
+// is on disk, plus everything the dashboard needs to edit it — the defaults the
+// analyzer would use without it, the effective document a run would see, and the
+// catalogue of knobs that actually change a score.
+type rulesPayload struct {
+	Path string `json:"path"`
+	// Exists reports whether rules.json is in this checkout.
+	Exists bool `json:"exists"`
+	// Valid is false when the file is not a JSON object; the analyzer then
+	// silently falls back to its defaults, which is worth showing.
+	Valid bool `json:"valid"`
+	// Content is the parsed file, nil when absent or unparseable.
+	Content map[string]any `json:"content"`
+	// Raw is the file verbatim, the sandbox editor's starting text.
+	Raw string `json:"raw"`
+	// SHA256 is the hash of the bytes on disk.
+	SHA256 string `json:"sha256"`
+	// Defaults is true when nothing on disk is in effect.
+	Defaults bool `json:"defaults"`
+	// DefaultDocument is the rules document the analyzer uses when a key is
+	// absent: the schema's defaults laid out by dot path.
+	DefaultDocument map[string]any `json:"default_document"`
+	// Effective is the value every field takes in a run: the file's value,
+	// resolved through its aliases, or the default when it sets nothing. The
+	// guided editor seeds itself from this, so an alias cannot make an input lie.
+	Effective map[string]any `json:"effective"`
+	Schema    []RulesField   `json:"schema"`
+	Engine    EngineStatus   `json:"engine"`
+	Note      string         `json:"note,omitempty"`
+	Warnings  []string       `json:"warnings,omitempty"`
+}
+
 func (s *Server) handleRules(w http.ResponseWriter, _ *http.Request) {
+	defaults := defaultRulesDocument()
+	schema := rulesSchema()
 	data, err := os.ReadFile(s.rulesPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			// The analyzer ships defaults when rules.json is absent; say so
 			// rather than failing the whole Rules tab.
-			writeJSON(w, http.StatusOK, map[string]any{
-				"path":     filepath.ToSlash(s.rulesPath),
-				"exists":   false,
-				"content":  nil,
-				"sha256":   "",
-				"defaults": true,
-				"engine":   s.engineStatus(),
-				"note":     "rules.json is not present; the analyzer uses its built-in defaults",
+			writeJSON(w, http.StatusOK, rulesPayload{
+				Path:            filepath.ToSlash(s.rulesPath),
+				Exists:          false,
+				Content:         nil,
+				SHA256:          "",
+				Defaults:        true,
+				DefaultDocument: defaults,
+				Effective:       defaults,
+				Schema:          schema,
+				Engine:          s.engineStatus(),
+				Note:            "rules.json is not present; the analyzer uses its built-in defaults",
 			})
 			return
 		}
@@ -57,17 +106,32 @@ func (s *Server) handleRules(w http.ResponseWriter, _ *http.Request) {
 
 	var decoded map[string]any
 	valid := jsonUnmarshal(data, &decoded) == nil
+	if !valid {
+		// A malformed file makes the analyzer fall back to its defaults with a
+		// warning on stderr. Say it here instead of showing an editor that
+		// pretends these values are in force.
+		decoded = nil
+	}
 	sum := sha256.Sum256(data)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"path":     relativeTo(s.workspace, s.rulesPath),
-		"exists":   true,
-		"valid":    valid,
-		"content":  decoded,
-		"raw":      string(data),
-		"sha256":   hex.EncodeToString(sum[:]),
-		"engine":   s.engineStatus(),
-		"defaults": false,
-	})
+	payload := rulesPayload{
+		Path:            relativeTo(s.workspace, s.rulesPath),
+		Exists:          true,
+		Valid:           valid,
+		Content:         decoded,
+		Raw:             string(data),
+		SHA256:          hex.EncodeToString(sum[:]),
+		Defaults:        false,
+		DefaultDocument: defaults,
+		Effective:       effectiveRulesDocument(decoded),
+		Schema:          schema,
+		Engine:          s.engineStatus(),
+	}
+	if !valid {
+		payload.Warnings = []string{
+			"rules.json is not a JSON object; the analyzer falls back to its built-in defaults for this run.",
+		}
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
@@ -87,6 +151,7 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 		SHA256:           result.SHA256,
 		Source:           result.Source,
 		Gate:             gateInfo,
+		Rules:            s.rulesOrigin(in),
 		ReproduceCommand: reproduceCommand(result.Rel, in.contextLines(), gateInfo.FailOn, hasCustomRules(in.CustomRules)),
 		Warnings:         nonNil(result.Warnings),
 	})
@@ -356,6 +421,14 @@ func gateFailOn(in input) string {
 		return "none"
 	}
 	return in.FailOn
+}
+
+// rulesOrigin describes the document a request ran under.
+func (s *Server) rulesOrigin(in input) rulesOrigin {
+	if hasCustomRules(in.CustomRules) {
+		return rulesOrigin{Custom: true, Label: strings.TrimSpace(in.RulesLabel)}
+	}
+	return rulesOrigin{Path: relativeTo(s.workspace, s.rulesPath)}
 }
 
 func hasCustomRules(raw []byte) bool {
