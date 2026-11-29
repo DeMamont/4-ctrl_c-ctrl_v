@@ -12,6 +12,10 @@ Dockerfile
 # in binaries for the wrong architecture.
 web/node_modules
 web/dist
+**/node_modules
 
 # Uploaded patches are runtime state, never build input.
 .greenci
+
+# Python build artifacts are never build input either.
+**/__pycache__

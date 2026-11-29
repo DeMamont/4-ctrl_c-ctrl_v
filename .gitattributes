@@ -1,0 +1,7 @@
+# LF everywhere, also on Windows checkouts with core.autocrlf=true: the
+# Dockerfile embeds a /bin/sh entrypoint and the Makefile recipes run in sh, and
+# both break on CRLF ("#!/bin/sh\r: not found").
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.gz binary

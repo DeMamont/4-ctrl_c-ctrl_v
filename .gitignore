@@ -26,3 +26,6 @@ __pycache__/
 .ruff_cache/
 .idea/
 /review.md
+
+# Benchmark runner output
+/bench.json

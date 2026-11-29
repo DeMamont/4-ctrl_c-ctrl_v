@@ -46,7 +46,7 @@ func (s *Server) Targets() []Target {
 	status := s.engineStatus()
 	seen := make(map[string]struct{})
 
-	append_ := func(out []Target, target Target) []Target {
+	addTarget := func(out []Target, target Target) []Target {
 		if _, ok := seen[target.Path]; ok {
 			return out
 		}
@@ -60,14 +60,14 @@ func (s *Server) Targets() []Target {
 	// dashboard that one attachment carries a second file to compare.
 	var out []Target
 	for _, attached := range s.registeredUploads() {
-		out = append_(out, attached.Target)
+		out = addTarget(out, attached.Target)
 	}
 	for _, dir := range s.benchmarkDirs() {
-		out = append_(out, Target{Path: dir, Label: "benchmark / " + filepath.Base(dir), Kind: "benchmark"})
+		out = addTarget(out, Target{Path: dir, Label: "benchmark / " + strings.TrimPrefix(dir, "benchmarks/"), Kind: "benchmark"})
 	}
 	for _, fixture := range s.demoTargets() {
 		if s.isDir(fixture.Path) {
-			out = append_(out, Target{Path: cleanRel(fixture.Path), Label: fixture.Label, Kind: "fixture"})
+			out = addTarget(out, Target{Path: cleanRel(fixture.Path), Label: fixture.Label, Kind: "fixture"})
 		}
 	}
 	if out == nil {
@@ -76,22 +76,49 @@ func (s *Server) Targets() []Target {
 	return out
 }
 
-// benchmarkDirs finds benchmarks/* directories, which is where the analyzer
-// team keeps its own fixtures.
+// benchmarkDirs finds the benchmark patches. A benchmark case is a directory
+// holding patch_* variants next to its tests (benchmarks/01-order-dispatch/
+// patch_a); each variant is offered on its own, so the analyzer never scans a
+// case's tests or both variants at once. A benchmarks/<dir> without patch_*
+// children is offered as-is, which keeps a flat benchmarks/patch_a working.
 func (s *Server) benchmarkDirs() []string {
-	entries, err := os.ReadDir(filepath.Join(s.workspace, "benchmarks"))
+	root := filepath.Join(s.workspace, "benchmarks")
+	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil
 	}
 	var dirs []string
 	for _, entry := range entries {
-		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+		name := entry.Name()
+		if !entry.IsDir() || strings.HasPrefix(name, ".") || name == "node_modules" {
 			continue
 		}
-		dirs = append(dirs, "benchmarks/"+entry.Name())
+		patches := patchDirs(filepath.Join(root, name))
+		if len(patches) == 0 {
+			dirs = append(dirs, "benchmarks/"+name)
+			continue
+		}
+		for _, patch := range patches {
+			dirs = append(dirs, "benchmarks/"+name+"/"+patch)
+		}
 	}
 	sort.Strings(dirs)
 	return dirs
+}
+
+// patchDirs lists the patch_* subdirectories of one benchmark case.
+func patchDirs(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, entry := range entries {
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), "patch_") {
+			out = append(out, entry.Name())
+		}
+	}
+	return out
 }
 
 func (s *Server) isDir(rel string) bool {

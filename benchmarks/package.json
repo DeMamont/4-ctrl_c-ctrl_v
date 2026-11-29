@@ -1,0 +1,12 @@
+{
+  "name": "greenci-benchmarks",
+  "private": true,
+  "type": "module",
+  "description": "Patch A vs Patch B pairs: both pass the same unit tests (green CI), only the architecture differs.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}

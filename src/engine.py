@@ -40,7 +40,7 @@ class RuleEngine:
     risk detectors, and produces a deterministic AnalysisReport.
     """
 
-    def __init__(self, config: Optional[Dict[str, Any]] = None):
+    def __init__(self, config: dict[str, Any] | None = None):
         self.config = config or DEFAULT_RULES_CONFIG
         self.parser = UniversalParser()
 
@@ -224,9 +224,9 @@ class RuleEngine:
         # Step 4: Evaluate duplicate clusters
         dup_cluster_count = 0
         for rule_hash, items in duplicate_clusters.items():
-            if len(items) < 2:
+            min_copies = self.config.get("min_copies", 2)
+            if len(items) < min_copies:
                 continue
-
             dup_cluster_count += 1
             n = len(items)
             base_weight = self.config["weights"]["DUPLICATE_BUSINESS_RULE"]

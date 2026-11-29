@@ -18,9 +18,76 @@ make sarif          # write ./report.sarif for the VS Code SARIF Viewer
 make verify         # replay 5x and prove identical SHA-256 (100% reproducible)
 make docker-demo    # the same demo inside the container
 make web            # build the React UI, then local dashboard -> http://localhost:8080
-make engine-deps    # install the analyzer into .venv (done by `make web` for you)
 make web-dev        # Vite dev server with hot reload -> http://localhost:5173
+make engine-deps    # install the analyzer into .venv (done by `make web` for you)
+make bench-test     # green CI: benchmark patches A and B pass the same tests
+make bench          # benchmark gate: expected risk levels + 5x identical SHA-256
+make docker-bench   # the same gate inside the image, no network
 ```
+
+### One-command judge demo (Docker only)
+
+The image carries the CLI, the Python analyzer with its grammars, `rules.json`
+and the benchmark pairs, so nothing has to be installed or mounted:
+
+```bash
+docker build -t greenci .
+docker run --rm --network none greenci bench        # 6 pairs, A vs B, 5 runs each
+docker run --rm --network none greenci \
+  --target benchmarks/02-shipping-label/patch_a \
+  --compare benchmarks/02-shipping-label/patch_b    # the A-vs-B verdict table
+docker run --rm --network none greenci \
+  --target benchmarks/02-shipping-label/patch_b --verify-runs 5   # evidence + reproducibility
+```
+
+## Benchmarks
+
+[`benchmarks/`](benchmarks/README.md) holds six Patch A / Patch B pairs (order
+dispatch, shipping labels, checkout discount, document access, signup
+validation, premium entitlement). In every pair **both variants pass the same
+`node:test` suite**, so CI is green for both, and only the architecture differs.
+[`benchmarks/manifest.json`](benchmarks/manifest.json) states the risk level the
+analyzer must report for each patch, and
+[`benchmarks/run_benchmarks.py`](benchmarks/run_benchmarks.py) enforces it:
+
+```
+case                       patch A        patch B         delta  sha256 A     sha256 B     result
+01-order-dispatch            0 LOW         74 HIGH          +74  …            …            PASS
+```
+
+It runs the analyzer 5 times per patch in fresh processes and fails on any
+SHA-256 drift, on an unexpected level, or when B does not score above A.
+
+## Rules config (`rules.json`)
+
+Every threshold and weight the analyzer uses is read from `rules.json` (pass
+another file with `--rules`). Its SHA-256 prefix is echoed as
+`engine.rules_hash` in every report, so a report always names the rules that
+produced it.
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `version` | `1.0.0` | Echoed as `rules_version` in the report |
+| `min_tokens_for_duplicate` | `5` | Expressions with fewer canonical AST tokens are ignored by duplicate detection (skips trivial `x => x.id`) |
+| `max_allowed_branches` | `4` | Decision points per function (`if`, `else`, loops, `&&`, `\|\|`, `!`) before `HIGH_COMPLEXITY` |
+| `max_allowed_depth` | `3` | Maximum `if`/loop nesting depth per function |
+| `safe_literals` | `0`, `1`, `-1`, `true`, `false`, `null`, `none`, `""`, `''` | Literals never reported as `MAGIC_LITERAL` (case-insensitive) |
+| `weights.DUPLICATE_BUSINESS_RULE` | `30` | Score for a rule defined *n* times: `round(w · (n−1)^1.3)` → 2 copies 30, 3 copies 74, 4 copies 125 |
+| `weights.HIGH_COMPLEXITY` | `15` | Per decision point above `max_allowed_branches` (at least once) |
+| `weights.MAGIC_LITERAL` | `8` | Per hardcoded literal inside a condition, comparison or arithmetic |
+| `thresholds.medium` / `thresholds.high` | `25` / `50` | `risk_score = min(100, Σ weights)`; `≥ medium` → MEDIUM, `≥ high` → HIGH |
+
+Unknown keys are ignored; a missing file falls back to these defaults with a
+warning on stderr. Try changes without touching the repository in the
+dashboard's rules sandbox (tab 04), or with
+`python3 benchmarks/run_benchmarks.py --rules my-rules.json`.
+
+## Continuous integration
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push and PR:
+Go tests, the benchmark `node:test` suites (green CI for both variants), the
+analyzer unit tests plus the benchmark gate, and an air-gapped
+`docker run --network none` of the image (demo, gate, and an A-vs-B compare).
 
 Without `make` (module lives in `greenci/`):
 
@@ -618,13 +685,13 @@ it as the reference shape. The bridge is tolerant, not brittle:
    stack needs one base-image swap in the Dockerfile.
    *Verified against the real analyzer branch: Python +
    `tree-sitter-language-pack` runs the full chain offline in a non-root
-   container, 5/5 identical hashes. Note its manifest is named
-   `requirments.txt` — accepted, but please rename it.*
-2. **Are the benchmark folders exactly** `benchmarks/patch_a` and
-   `benchmarks/patch_b`? `make demo-a`, `make demo-b` and `make docker-engine`
-   are wired to those paths. The analyzer currently emits `src/...` paths only
-   for `greenci/testdata/patch_b`, so the `benchmarks/` demo targets are still
-   unproven.
+   container, 5/5 identical hashes. The manifest is now `requirements.txt`
+   (the misspelled name is still accepted).*
+2. **Benchmark layout** — settled: `benchmarks/<case>/patch_a` and
+   `benchmarks/<case>/patch_b`, six cases, listed in `benchmarks/manifest.json`.
+   `make bench`, `make bench-compare` and `make docker-bench` use them; the
+   dashboard lists each `patch_*` as its own target. `make demo-a`/`demo-b`
+   still use the `greenci/testdata` fixture pair.
 3. **Is all of your diagnostics on stderr**, with only the JSON report on
    stdout? That is what makes the error messages readable and the JSON decodable.
 
@@ -663,4 +730,14 @@ web/                          dashboard UI: React 19 + Vite (see "Frontend layou
   src/styles/app.css          the complete visual system
   dist/                       build output, served by greenci-web (git-ignored)
 rules.json                    analyzer rules; mirrored by the UI's sandbox
+requirements.txt              pinned analyzer dependencies (baked into the image)
+analyzer/main.py              analyzer CLI: AST + rules -> RawReport JSON on stdout
+src/                          parser (tree-sitter -> UIR), rule engine, models
+TestBenches/                  analyzer unit tests (unittest)
+benchmarks/
+  manifest.json               expected risk level per patch
+  run_benchmarks.py           benchmark gate (levels + 5x SHA-256)
+  <case>/patch_a, patch_b     clean vs risky variant, same exported API
+  <case>/tests/               one node:test suite run against both variants
+.github/workflows/ci.yml      Go, green benchmarks, analyzer gate, air-gapped Docker
 ```
