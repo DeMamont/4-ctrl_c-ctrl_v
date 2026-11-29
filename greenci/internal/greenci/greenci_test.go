@@ -669,3 +669,46 @@ func TestSARIFBaseDirRejectsUnsafePrefixes(t *testing.T) {
 		}
 	}
 }
+
+// TestSARIFSingleFileTargetIsNotDoubled guards the uploaded-patch shape: when
+// the target is one file, the engine reports evidence by bare file name, and
+// prefixing it with the target used to produce `patch.ts/patch.ts` — a URI that
+// resolves to nothing in VS Code.
+func TestSARIFSingleFileTargetIsNotDoubled(t *testing.T) {
+	report := FinalReport{
+		TargetPath: "risky_patch.ts",
+		RiskLevel:  "LOW",
+		Findings: []FinalFinding{{
+			RuleID:   "MAGIC_LITERAL",
+			Severity: "LOW",
+			Message:  "Hardcoded literal in condition",
+			Evidence: EvidenceSnippet{File: "risky_patch.ts", StartLine: 4, EndLine: 4},
+		}},
+	}
+
+	data, err := ToSARIF(report)
+	if err != nil {
+		t.Fatalf("ToSARIF: %v", err)
+	}
+	var log struct {
+		Runs []struct {
+			Results []struct {
+				Locations []struct {
+					PhysicalLocation struct {
+						ArtifactLocation struct {
+							URI string `json:"uri"`
+						} `json:"artifactLocation"`
+					} `json:"physicalLocation"`
+				} `json:"locations"`
+			} `json:"results"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(data, &log); err != nil {
+		t.Fatalf("SARIF is invalid JSON: %v", err)
+	}
+
+	got := log.Runs[0].Results[0].Locations[0].PhysicalLocation.ArtifactLocation.URI
+	if want := "risky_patch.ts"; got != want {
+		t.Errorf("single-file target URI = %q, want %q", got, want)
+	}
+}

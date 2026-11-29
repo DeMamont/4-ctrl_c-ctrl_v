@@ -16,6 +16,22 @@ RUN cd greenci && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/gree
 # starts the HTTP server instead.
 RUN cd greenci && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/greenci-web ./cmd/greenci-web
 
+# ---- dashboard UI stage ----------------------------------------------------
+# The dashboard is a React app built by Vite. It is compiled here rather than in
+# the builder stage because it needs Node, and rather than on the host so that
+# `docker build .` works from a clean checkout with no node_modules present.
+FROM node:24-alpine AS web
+
+WORKDIR /src/web
+
+# The lockfile makes the install reproducible; the manifests come first so the
+# npm cache layer survives edits to the UI sources.
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+
+COPY web/ ./
+RUN npm run build
+
 # ---- engine dependencies stage ---------------------------------------------
 # Debian slim (glibc), not Alpine/musl. This matters for the planned analyzer
 # stack (Python + tree-sitter-language-pack): its only published wheels are
@@ -125,10 +141,12 @@ SH
 COPY --from=builder /out/greenci /usr/local/bin/greenci
 COPY --from=builder /out/greenci-web /usr/local/bin/greenci-web
 COPY --chown=greenci:greenci greenci/testdata/ /app/testdata/
-# The dashboard assets are read from disk per request, so editing the UI in the
-# image - or bind-mounting a checkout over /workspace - needs no rebuild.
-COPY --chown=greenci:greenci web/ /app/web/
+# The built dashboard lives next to the fixtures and is pointed at explicitly:
+# the runtime workspace is a mounted checkout, which has no web/dist of its own.
+COPY --from=web --chown=greenci:greenci /src/web/dist/ /app/web/
 COPY --chown=greenci:greenci rules.json /app/rules.json
+
+ENV GREENCI_WEB_DIR=/app/web
 
 # /workspace is the mount point for the analyzed repository, so the defaults
 # --engine "python3 analyzer/main.py" and --rules rules.json resolve against the

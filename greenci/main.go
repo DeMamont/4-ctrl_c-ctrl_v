@@ -206,14 +206,15 @@ func run(args []string) error {
 	return nil
 }
 
-// validateTarget fails fast on a bad --target, before the engine is started.
+// validateTarget fails fast on a bad --target, before the engine is started. A
+// target is a directory to scan or a single file to read on its own.
 func validateTarget(target string) error {
 	info, err := os.Stat(target)
 	if err != nil {
 		return fmt.Errorf("target %q is not accessible: %w", target, err)
 	}
-	if !info.IsDir() {
-		return fmt.Errorf("target %q is not a directory", target)
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		return fmt.Errorf("target %q is neither a file nor a directory", target)
 	}
 	return nil
 }

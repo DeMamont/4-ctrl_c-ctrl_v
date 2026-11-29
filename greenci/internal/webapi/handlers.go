@@ -128,7 +128,7 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 	comparison := greenci.Comparison{
 		Left:   left.Report,
 		Right:  right.Report,
-		Labels: [2]string{"Patch A (clean)", "Patch B (risky)"},
+		Labels: s.comparisonLabels(left.Rel, right.Rel),
 	}
 
 	resp := CompareResponse{
@@ -327,7 +327,7 @@ func isBadRequest(err error) bool {
 	for _, fragment := range []string{
 		"outside the workspace",
 		"is not accessible",
-		"is not a directory",
+		"is neither a file nor a directory",
 		"must be a subdirectory",
 		"target is required",
 		"custom_rules must be",

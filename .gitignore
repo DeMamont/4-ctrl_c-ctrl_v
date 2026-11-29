@@ -3,11 +3,13 @@
 /report.json
 /report.sarif
 
-# Web dashboard: there is no build step, so nothing but the binaries and the
-# editor droppings of a future toolchain belong here.
+# Web dashboard: the React sources are committed, the Vite bundle is not.
 /bin/greenci-web
 web/dist/
 web/node_modules/
+
+# Attached patch files: uploaded sources are per-run and never committed.
+.greenci/
 
 # Go workspace leftovers
 greenci/greenci
