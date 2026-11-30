@@ -2,7 +2,7 @@
 
 Hackathon repository for challenge 4, team ctrl_c&amp;&amp;ctrl_v.
 
-`greenci` turns a raw analyzer report into a deterministic, evidence-backed
+`DupeSeek` turns a raw analyzer report into a deterministic, evidence-backed
 architectural risk report — terminal, JSON, and SARIF.
 
 ## Quick start
